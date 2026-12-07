@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feishu-agent-mesh"
+version = "0.1.0-alpha.1"
+description = "Thin-channel Feishu multi-agent collaboration protocol & reference core for Antigravity (AGY) and DeepSeek Harness (DSH)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["packages/core-py"]

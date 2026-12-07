@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ddt2501/feishu-agent-mesh/protocol/schema/relay_state.schema.json",
+  "title": "Feishu Agent Mesh Relay State",
+  "description": "Per-group relay state, circuit breaker counters, and owner-activation flag.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "chat_id",
+    "owner_activated",
+    "relay_enabled",
+    "relay_max_turns",
+    "relay_turn_count"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.1"
+    },
+    "chat_id": {
+      "type": "string"
+    },
+    "owner_activated": {
+      "type": "boolean",
+      "description": "Must be set true by a whitelisted human owner before any peer bot turn can run."
+    },
+    "relay_enabled": {
+      "type": "boolean"
+    },
+    "relay_max_turns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 12
+    },
+    "relay_turn_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "last_speaker_logical_id": {
+      "type": "string"
+    },
+    "default_peer_logical_id": {
+      "type": "string"
+    }
+  }
+}
