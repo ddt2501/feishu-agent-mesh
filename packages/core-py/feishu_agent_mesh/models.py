@@ -30,11 +30,9 @@ from . import models_generated as _generated
 from .models_generated import (
     AgentRuntime,
     AtTarget,
-    ChatOverride,
     ContentType,
     ControlMarker,
     DeliveryMode,
-    Mention,
     SenderType,
     TrustLevel,
 )
@@ -73,6 +71,82 @@ def _coerce_enum(enum_type: Any, value: Any) -> Any:
         return enum_type(value)
     except (ValueError, TypeError):
         return value
+
+
+def _require_bool(
+    field_name: str, value: Any, *, allow_none: bool = False
+) -> Optional[bool]:
+    """Return ``value`` only if it is a real ``bool`` (never a truthy string).
+
+    ``bool("false") == True`` is the classic silent-flip bug: it can enable
+    relay, claim owner activation, or mark a message as a mention. The runtime
+    constructors therefore reject anything that is not a real bool instead of
+    coercing it, naming the field and the actual type in the error.
+    """
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(
+            f"{field_name} must be a bool, got NoneType (None)"
+        )
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{field_name} must be a bool, got {type(value).__name__} ({value!r})"
+        )
+    return value
+
+
+def _require_int(
+    field_name: str, value: Any, *, minimum: Optional[int] = None
+) -> int:
+    """Return ``value`` only if it is a real ``int`` (bools/floats/strs rejected).
+
+    ``int("4")`` and ``int(4.5)`` silently accept values that the closed v0.2
+    schema would later reject (or truncate), and ``True`` is an ``int`` in
+    Python. The runtime constructors keep the same strictness as ``from_wire``.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"{field_name} must be an int, got {type(value).__name__} ({value!r})"
+        )
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{field_name} must be >= {minimum}, got {value!r}")
+    return value
+
+
+@dataclass(init=False)
+class Mention(_generated.Mention):
+    """A single resolved mention target with a strict boolean constructor."""
+
+    def __init__(
+        self, open_id: str, is_bot: bool, name: Optional[str] = None
+    ) -> None:
+        super().__init__(
+            open_id=open_id,
+            is_bot=_require_bool("Mention.is_bot", is_bot),
+            name=name,
+        )
+
+
+@dataclass(init=False)
+class ChatOverride(_generated.ChatOverride):
+    """Per-chat relay override with a strict optional boolean constructor."""
+
+    def __init__(
+        self,
+        chat_id: str,
+        default_peer_logical_id: Optional[str] = None,
+        trusted_for_relay: Optional[bool] = None,
+    ) -> None:
+        super().__init__(
+            chat_id=chat_id,
+            default_peer_logical_id=default_peer_logical_id,
+            trusted_for_relay=_require_bool(
+                "ChatOverride.trusted_for_relay",
+                trusted_for_relay,
+                allow_none=True,
+            ),
+        )
 
 
 class _WireMixin:
@@ -123,7 +197,9 @@ class PeerIdentity(_WireMixin, _generated.PeerIdentity):
             peer_app_id=peer_app_id or local_app_id,
             runtime=_coerce_enum(AgentRuntime, runtime),
             aliases=list(aliases or []),
-            trusted_for_relay=bool(trusted_for_relay),
+            trusted_for_relay=_require_bool(
+                "PeerIdentity.trusted_for_relay", trusted_for_relay
+            ),
         )
 
     @property
@@ -142,6 +218,16 @@ class PeerIdentity(_WireMixin, _generated.PeerIdentity):
         if q == self.logical_id.lower() or q == self.display_name.lower():
             return True
         return any(q == a.strip().lower() for a in self.aliases if a.strip())
+
+
+def _require_peer(peer: Any) -> "PeerIdentity":
+    """Reject non-PeerIdentity roster entries instead of raising AttributeError."""
+    if not isinstance(peer, PeerIdentity):
+        raise ValueError(
+            "PeerRoster.peers entries must be PeerIdentity instances, "
+            f"got {type(peer).__name__} ({peer!r})"
+        )
+    return peer
 
 
 @dataclass(init=False)
@@ -177,9 +263,12 @@ class PeerRoster(_WireMixin, _generated.PeerRoster):
         if peers is None:
             return {}
         if isinstance(peers, dict):
+            for peer in peers.values():
+                _require_peer(peer)
             return dict(peers)
         normalized: Dict[str, PeerIdentity] = {}
         for peer in peers:
+            _require_peer(peer)
             key = peer.logical_id
             if key in normalized:
                 # Silently overwriting would drop a peer from the roster (and
@@ -283,32 +372,47 @@ class RelayState(_WireMixin, _generated.RelayState):
         schema_version: str = "0.2",
     ) -> None:
         # Out-of-range values are a caller bug, not something to clamp: a
-        # silent clamp would hide a misconfigured circuit breaker.
+        # silent clamp would hide a misconfigured circuit breaker. Types are
+        # checked as strictly as the wire layer: "4", 4.5 and True are not
+        # integers here (bool is an int subclass in Python, hence the guard).
         if relay_max_turns is None:
             relay_max_turns = DEFAULT_RELAY_MAX_TURNS
-        turns = int(relay_max_turns)
+        turns = _require_int("RelayState.relay_max_turns", relay_max_turns)
         if not (MIN_RELAY_MAX_TURNS <= turns <= MAX_RELAY_MAX_TURNS):
             raise ValueError(
                 f"relay_max_turns must be between {MIN_RELAY_MAX_TURNS} and "
                 f"{MAX_RELAY_MAX_TURNS}, got {relay_max_turns!r}"
             )
         if local_turn_count is None:
-            local_turn_count = relay_turn_count
-        count = int(local_turn_count)
-        if count < 0:
-            raise ValueError(
-                f"local_turn_count must be >= 0, got {local_turn_count!r}"
+            count = _require_int(
+                "RelayState.relay_turn_count", relay_turn_count, minimum=0
+            )
+        else:
+            count = _require_int(
+                "RelayState.local_turn_count", local_turn_count, minimum=0
+            )
+        if last_peer_turn is not None:
+            last_peer_turn = _require_int(
+                "RelayState.last_peer_turn", last_peer_turn, minimum=0
             )
         super().__init__(
             schema_version=schema_version,
             chat_id=chat_id,
-            owner_activated=bool(owner_activated),
-            relay_enabled=bool(relay_enabled),
-            auto_relay_enabled=bool(auto_relay_enabled),
+            owner_activated=_require_bool(
+                "RelayState.owner_activated", owner_activated
+            ),
+            relay_enabled=_require_bool(
+                "RelayState.relay_enabled", relay_enabled
+            ),
+            auto_relay_enabled=_require_bool(
+                "RelayState.auto_relay_enabled", auto_relay_enabled
+            ),
             relay_max_turns=turns,
             local_turn_count=count,
             last_peer_turn=last_peer_turn,
-            peer_stop_received=bool(peer_stop_received),
+            peer_stop_received=_require_bool(
+                "RelayState.peer_stop_received", peer_stop_received
+            ),
             last_speaker_logical_id=last_speaker_logical_id or "",
             default_peer_logical_id=default_peer_logical_id or "",
         )
@@ -321,6 +425,22 @@ class RelayState(_WireMixin, _generated.RelayState):
     @relay_turn_count.setter
     def relay_turn_count(self, value: int) -> None:
         self.local_turn_count = max(0, int(value or 0))
+
+
+def _mention_from_any(mention: Any) -> Mention:
+    """Normalize a Mention or mapping into the strict Mention constructor.
+
+    The mapping path keeps the old ``is_bot=False`` default for legacy callers
+    but no longer coerces strings: ``{"is_bot": "false"}`` raises instead of
+    silently becoming True.
+    """
+    if isinstance(mention, _generated.Mention):
+        open_id, is_bot, name = mention.open_id, mention.is_bot, mention.name
+    else:
+        open_id = str(mention.get("open_id", ""))
+        is_bot = mention.get("is_bot", False)
+        name = mention.get("name")
+    return Mention(open_id=open_id, is_bot=is_bot, name=name)
 
 
 @dataclass(init=False)
@@ -354,23 +474,16 @@ class InboundMessage(_WireMixin, _generated.InboundGroupMessage):
             sender_type=_coerce_enum(SenderType, sender_type),
             content_type=_coerce_enum(ContentType, content_type),
             text=text,
-            mentions=[
-                mention
-                if isinstance(mention, Mention)
-                else Mention(
-                    open_id=str(mention.get("open_id", "")),
-                    name=mention.get("name"),
-                    is_bot=bool(mention.get("is_bot", False)),
-                )
-                for mention in (mentions or [])
-            ],
-            mentioned_self=bool(mentioned_self),
+            mentions=[_mention_from_any(mention) for mention in (mentions or [])],
+            mentioned_self=_require_bool(
+                "InboundMessage.mentioned_self", mentioned_self
+            ),
             mentioned_peers=list(mentioned_peers or []),
-            has_images=bool(has_images),
+            has_images=_require_bool("InboundMessage.has_images", has_images),
             trust_level=_coerce_enum(TrustLevel, trust_level),
             root_id=root_id,
             parent_id=parent_id,
-            is_thread=bool(is_thread),
+            is_thread=_require_bool("InboundMessage.is_thread", is_thread),
         )
 
 
