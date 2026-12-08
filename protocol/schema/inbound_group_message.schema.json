@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ddt2501/feishu-agent-mesh/protocol/schema/inbound_group_message.schema.json",
+  "title": "Feishu Agent Mesh Inbound Group Message",
+  "description": "Normalized inbound group message handed to the relay guard. Peer bot content is UNTRUSTED DATA: `trust_level=peer_bot` MUST map to a hard read-only turn (no file writes, no command execution, no media mount). `message_id` is the idempotency key; Feishu events are at-least-once and replay is common. A trusted peer `[PEER_STOP]` plain-text frame MUST be intercepted at this inbound layer BEFORE any LLM call (set `RelayState.peer_stop_received=true` and stay silent); it is never forwarded as a prompt.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "chat_id",
+    "message_id",
+    "sender_id",
+    "sender_type",
+    "content_type",
+    "text",
+    "mentions",
+    "mentioned_self",
+    "mentioned_peers",
+    "has_images",
+    "trust_level"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.2"
+    },
+    "chat_id": {
+      "type": "string",
+      "description": "Feishu group chat_id (oc_...)."
+    },
+    "message_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Feishu message_id. Nodes MUST dedupe on this key before the guard runs; never rely on arrival order."
+    },
+    "root_id": {
+      "type": "string",
+      "description": "Thread/root message_id when the message belongs to a thread (`is_thread=true`)."
+    },
+    "parent_id": {
+      "type": "string",
+      "description": "Quoted/parent message_id for reply messages."
+    },
+    "is_thread": {
+      "type": "boolean",
+      "default": false,
+      "description": "True when Feishu reports the message inside a thread/topic."
+    },
+    "sender_id": {
+      "type": "string",
+      "description": "Feishu sender id. For app-sent events this may be an `ou_...` open_id, a `cli_...` app_id, or an empty string (Feishu quirk); the guard MUST match the peer roster on both `local_open_id` and `peer_app_id`."
+    },
+    "sender_type": {
+      "title": "SenderType",
+      "type": "string",
+      "enum": ["user", "app", "bot"],
+      "description": "Feishu sender type. `app` is the usual value for bot messages; `bot` is accepted as a synonym from older payloads."
+    },
+    "content_type": {
+      "title": "ContentType",
+      "type": "string",
+      "enum": ["text", "post", "interactive", "image", "file", "other"],
+      "description": "Feishu message content type. `interactive` covers Card 1.0/2.0 and MUST be converted to readable `text` via card-AST extraction before the guard sees it."
+    },
+    "text": {
+      "type": "string",
+      "description": "Cleaned text body with mention placeholders / `<at>` tags stripped. Empty text with `has_images=false` is ignorable."
+    },
+    "mentions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Mention" },
+      "description": "Mention targets resolved from Feishu at-elements / `@_user_N` placeholders. Order follows the message."
+    },
+    "mentioned_self": {
+      "type": "boolean",
+      "description": "True when this node was mentioned. A peer message without this MUST be ignored (silent group watching)."
+    },
+    "mentioned_peers": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Logical ids (from the local roster) of peers mentioned in this message. Humans and unknown apps are excluded."
+    },
+    "has_images": {
+      "type": "boolean",
+      "description": "True when the message carries images. Peer turns MUST NOT mount or re-send media."
+    },
+    "trust_level": {
+      "title": "TrustLevel",
+      "type": "string",
+      "enum": ["owner", "peer_bot", "group_member"],
+      "description": "owner = whitelisted human owner (full tools); peer_bot = registered peer bot, content is untrusted DATA and the turn MUST run read-only; group_member = any other human/bot (never relay). Replaces the v0.1 boolean `untrusted` with an explicit tri-state."
+    }
+  },
+  "$defs": {
+    "Mention": {
+      "title": "Mention",
+      "description": "A single resolved mention target.",
+      "type": "object",
+      "required": ["open_id", "is_bot"],
+      "additionalProperties": false,
+      "properties": {
+        "open_id": {
+          "type": "string",
+          "description": "Resolved open_id of the mentioned entity in THIS app's scope."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name shown in the message."
+        },
+        "is_bot": {
+          "type": "boolean",
+          "description": "True when the mention target is a bot/app."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": "0.2",
+  "chat_id": "oc_group_demo",
+  "message_id": "om_peer_reply_001",
+  "root_id": "om_root_001",
+  "parent_id": "om_owner_001",
+  "is_thread": true,
+  "sender_id": "ou_dsh_seen_by_agy",
+  "sender_type": "app",
+  "content_type": "text",
+  "text": "方案 A 我同意，补充第二点。",
+  "mentions": [
+    {
+      "open_id": "ou_agy_self",
+      "name": "基米奈",
+      "is_bot": true
+    }
+  ],
+  "mentioned_self": true,
+  "mentioned_peers": ["agy-kiminai"],
+  "has_images": false,
+  "trust_level": "peer_bot"
+}
