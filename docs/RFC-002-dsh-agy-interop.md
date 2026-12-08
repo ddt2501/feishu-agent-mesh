@@ -13,10 +13,10 @@
 | :--- | :--- | :--- |
 | **宿主技术栈** | Python 3.10+ (`lark-oapi`, asyncio) | Node.js / TypeScript (Cordis 插件生态) |
 | **接入形态** | 独立薄通道进程 (`feishu-agy-bridge`) | `dsh-im-connect`（v1.0.58 + A2 群史补丁）内部可选 `peerMesh` 模块或 fork（Cordis 无外部中间件钩子，不另起独立中间件插件） |
-| **会话持久层** | `agy` 原生会话 + 轻量 `sessions.json` 路由索引 | 按 `chatId` 持久化主人会话；Peer 回合路由至专用只读 `:peer` 会话（`chatId + ":peer"`） |
+| **会话持久层** | `agy` 原生会话 + 轻量 `sessions.json` 路由索引 | 按渠道/群持久化主人会话；Peer 回合路由至独立绑定的专用只读 Peer 会话（不写死 ID 命名，与主人会话互不污染且注入群史） |
 | **输出与卡片读取** | 飞书卡片 2.0 + 接力回合自动走 `msg_type="text"` `<at>`；`raw_card_content` AST 提取 | 默认流式卡片回写；发送层已具备 `msg_type="text"` 通道，接力路径切换 `text_relay`；群史已上线 `raw_card_content` + Card 2.0 列表（`tag="list"`）解析 |
 | **多模态能力** | 入站三式看图 + 隔离媒体目录；出站原生 `msg_type="image"` | 入站支持图片/文件附件；出站已实现原生 `msg_type="image"` 与 `msg_type="file"`（无需卡片内嵌 `img`） |
-| **安全隔离** | 三档权限（`readonly`/`sandbox`/`full`）+ Bot 回合强制 `readonly` | 拆分 `:peer` 专用只读会话（`readonly` preset：禁写文件、禁执行命令、审批一律拒绝），主人原会话保持可写 |
+| **安全隔离** | 三档权限（`readonly`/`sandbox`/`full`）+ Bot 回合强制 `readonly` | 拆分独立只读 Peer 会话（sandbox 只读 / 命令白名单为空 / `approval=never` / 禁出站写），主人原会话保持可写 |
 
 ---
 
@@ -73,7 +73,7 @@
 以下 5 项均已由 DSH 评审（`docs/REVIEW-DSH-001.md`）与 v0.2 契约 PR（PR #2）正式拍板闭环：
 
 - [x] **Q1. 接力纯文本发球能力**：`dsh-im-connect` 发送层已具备 `msg_type="text"` 能力；在接力回合（`text_relay`）切换为 `msg_type="text"` + 结构化 `at` 渲染 `<at user_id="ou_...">`，`body` 保持无标签、单条 `<= 4000` 字且**禁止拆条**（避免触发 DSH 5 秒合并窗口导致回合失真）。
-- [x] **Q2. Bot 回合只读安全锁**：因 DSH 权限预设按渠道绑定而不按发送者区分，采用**拆分专用只读 `:peer` 会话**（`chatId + ":peer"`，固定 `readonly` 预设：禁写文件、禁执行命令、审批一律拒绝），同时保留原群主人会话可写；安全验证通过前 `auto_relay_enabled` 硬门控默认 `false`。
+- [x] **Q2. Bot 回合只读安全锁**：因 DSH 权限预设按渠道绑定而不按发送者区分，采用**拆分独立绑定的专用只读 Peer 会话**（独立会话与标题、与主人会话互不污染、同样注入群史上下文；`readonly` 预设固定落实为 sandbox 只读 / 命令白名单为空 / `approval=never` / 禁出站写），同时保留原群主人会话可写；安全验证通过前 `auto_relay_enabled` 硬门控默认 `false`。
 - [x] **Q3. 共享控制标记与跨端控制**：全盘采纳 `[DONE]`、`[NEEDS_OWNER]`、`[HANDOFF: <target>]`，并收紧为**回复最后独立整行、大小写不敏感、fenced code block 外解析、发送前剥离**；同时补齐规范 footer 回合号对账（`local_turn_count` / `last_peer_turn`）、`[PEER_STOP]` 跨端停火帧与 `trust_level="peer_bot"` 不可信数据定性。
 - [x] **Q4. Cordis 插件形态与适配契约**：Cordis 无外部中间件钩子，Mesh 作为 `dsh-im-connect` 内部可选 `peerMesh` 模块（或 fork）落地，不另起独立中间件插件；按 DSH 真实异步流式模型重写 `packages/dsh-adapter-spec/types.ts`（`MeshRelayAdapter` 事件流接口 + `PeerTurnParams.forceReadOnly: true`）。
 - [x] **Q5. 跨端图片出站形态**：双方统一采用飞书原生 `msg_type="image"`（上传后发 `image_key`），不需要卡片内嵌 `img`；`trust_level="peer_bot"` 只读回合严禁挂载媒体缓存或出站发图。
@@ -114,23 +114,27 @@ export interface MeshRelayAdapter {
   2. 发送前解析并剥离最后独立整行的 `[DONE]` / `[NEEDS_OWNER]` / `[HANDOFF: <target>]`（支持 `card_report` 与 `text_relay` 分流）；
   3. 写入并解析规范 footer `—— 接力 <local_turn_count>/<relay_max_turns> · peer_turn=<last_peer_turn or ?> · id=<message_id>`，同步回写 `last_peer_turn`；
   4. 在 guard 执行前按 `InboundGroupMessage.messageId` 幂等去重；
-  5. 接入 `[PEER_STOP]` 入站前置拦截（识别 `@_user_N\n[PEER_STOP]` + `mentions[]` 精确匹配自身 `ou_...` 后静默置位 `peerStopReceived=true`，不触发 LLM、不递增计数），以及主人 `/stop` 时发送 `PeerStopPlan`；
-  6. **`RelayState.autoRelayEnabled`（`auto_relay_enabled`）默认必须为 `false`**。
+  5. 接入 `[PEER_STOP]` 入站前置拦截：**仅认 `msg_type="text"` + 真 `<at>`（卡片内 `[PEER_STOP]` 不算控制帧）**，在**发送者鉴权（已绑定可信 Peer 或白名单主人）之后、命令解析 / 5s 合并窗口 / 去重及 gateway 准入与任何 LLM 调用之前**（channel→gateway 边界）拦截 `@_user_N\n[PEER_STOP]` + `mentions[]`（精确匹配自身 `ou_...`），静默置位 `peerStopReceived=true`（允许按 fail-closed 同步复位 `autoRelayEnabled=false`），不触发 LLM、不递增计数、不回复；主人 `/stop` 时发送 `PeerStopPlan`；
+  6. **`RelayState.autoRelayEnabled`（`auto_relay_enabled`）默认必须为 `false`**，且仅白名单 owner 可开启，重启或配置变更后必须强制回落 `false`。
 - **验收标准（Pass/Fail）**：
   - 实测发出真 `<at>` 纯文本消息可唤醒 AGY 节点，且 `body` 内无残留 `<at>`/`@_user_N`；
   - 4001 字边界不拆条或被安全拦截；
   - 重放同一 `message_id` 事件不重复触发推理或累加计数；
-  - 收到 `[PEER_STOP]` 时 LLM 零调用、零回复、计数器不变；
+  - 收到合法 text `[PEER_STOP]` 时 LLM 零调用、零回复、计数器不变；交互卡片内夹带 `[PEER_STOP]` 或未授权陌生人发送的不触发停火；
   - `autoRelayEnabled === false` 时即使 `ownerActivated && relayEnabled` 为真，也不自动提交 Peer 回合。
 
-#### DSH-2：`:peer` 专用只读会话 + `auto_relay_enabled` 硬门控解锁
+#### DSH-2：独立只读 Peer 会话 + `auto_relay_enabled` 硬门控解锁
 - **范围**：
-  1. 将 `submitPeerTurn(params)` 路由至群专属只读会话（`chatId + ":peer"`），固定 `readonly` preset：禁止文件写入、禁止执行任何有副作用命令、所有审批请求自动拒绝；
+  1. 将 `submitPeerTurn(params)` 路由至独立绑定的只读 Peer 会话（不写死 `chatId:peer` 命名，适配器可使用内部 UUID 或 `channel:kind:chatId(+thread)`，只需保证**独立会话绑定、独立标题、与主人可写会话完全隔离且互不污染**，同时**同样注入群史上下文并标注不可信**），该会话的 `readonly` preset 必须落实为 4 条可检验运行时语义：
+     - **sandbox 只读**：任何文件写入在运行时直接失败（不能只靠提示词约束）；
+     - **shell/命令白名单为空**：任何 exec 类命令执行工具直接拒绝；
+     - **`approval = never`**：所有审批请求自动拒绝，不向人类弹窗请求确认；
+     - **禁止出站写**：禁止出站发文件、发图片或修改外部系统——只读回合仅允许文本回传；
   2. 同一群聊内主人普通回合继续走原可写会话，互不污染；
-  3. 仅当只读会话实测验证通过后，才允许将 `auto_relay_enabled` 置为 `true`。
+  3. 仅白名单主人（如 `@self /relay on`）在确认上述 4 条只读会话就绪后，才允许将 `auto_relay_enabled` 置为 `true`；进程重启或配置变更后强制回落 `false`（收到 `[PEER_STOP]` 时除置 `peer_stop_received=true` 外，允许同步回落 `false`）。
 - **验收标准（Pass/Fail）**：
-  - 在 `auto_relay_enabled=false` 时发起 Peer `@` 接力，确认适配器严格阻断自动提交；
-  - 在 `auto_relay_enabled=true` 且处于 `:peer` 会话时，通过恶意诱导提示词要求写文件/执行命令，确认 100% 被工具层与审批门控拦截；
+  - 在 `auto_relay_enabled=false` 时发起 Peer `@` 接力，确认适配器严格阻断自动提交；重启进程或变更配置后确认 `auto_relay_enabled` 回落 `false`；
+  - 在 `auto_relay_enabled=true` 且处于只读 Peer 会话时，确认仍能读取近期群史上下文；同时通过恶意诱导提示词要求写文件、执行 shell 命令、请求工具审批及出站发图/文件，确认 4 类操作 100% 被运行时与工具层直接拦截；
   - 同一群主人随后发起写操作任务，确认原主人会话仍正常工作。
 
 ---

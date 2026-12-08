@@ -134,7 +134,7 @@
 | 无标记 | `"none"` | 2 Agent 默认回传当前对话伙伴；≥3 Agent 由策略或 `chat_overrides[].default_peer_logical_id` 决定。 |
 
 ### 5.2 `[PEER_STOP]` 跨端停火控制帧（`PeerStopPlan`）
-`[PEER_STOP]` 是主人触发 `/stop` 后节点发往对端的专用控制帧，绝不走卡片：
+`[PEER_STOP]` 是主人触发 `/stop` 后节点发往对端的专用控制帧，**仅限 `msg_type="text"` 纯文本加真 `<at>`，绝不走卡片（交互卡片内出现的 `[PEER_STOP]` 不构成控制帧）**：
 
 1. **精确出站线形（Outbound Wire Form）**：单条 `msg_type="text"` 纯文本消息，小写 `<at ...>` + 换行 + 大写 `[PEER_STOP]`，禁止额外正文或标签内换行：
    ```text
@@ -147,10 +147,10 @@
    [PEER_STOP]
    ```
    并附带解析后的 `mentions[]` 数组。
-3. **入站强制拦截（Pre-LLM）**：
-   - 接收端**必须在任何 LLM 调用之前**于入站层调用 `protocol.parse_peer_stop(text, mentions=..., self_open_id=...)`；
-   - 校验要求：提供 `self_open_id` 时必须精确匹配该 `ou_...`（防止发给 Peer C 的停火帧误停 Peer B），未提供时 `mentions` 必须恰好包含 1 个有效 `ou_...`（绝不接受 `cli_...`、裸 `[PEER_STOP]`、大小写变体或夹带正文的消息）；
-   - 命中后立即置 `RelayState.peer_stop_received = true`，**完全静默吞掉**（不注入 prompt、不递增 `local_turn_count`、不回复）；
+3. **入站强制拦截与优先级（Sender Auth 之后、Gateway/LLM 之前）**：
+   - 接收端必须在**发送者鉴权（确认来自已绑定可信 Peer 或白名单主人，防止未授权陌生人停火 DoS）之后、命令解析 / 5 秒合并窗口 / 去重入队及任何 LLM 调用之前**，调用 `protocol.parse_peer_stop(text, mentions=..., self_open_id=...)`；
+   - 校验要求：提供 `self_open_id` 时必须精确匹配该 `ou_...`（防止发给 Peer C 的停火帧误停 Peer B），未提供时 `mentions` 必须恰好包含 1 个有效 `ou_...`（绝不接受 `cli_...`、裸 `[PEER_STOP]`、大小写变体、交互卡片消息或夹带正文的消息）；
+   - 命中后立即置 `RelayState.peer_stop_received = true`（节点亦可按 fail-closed 策略同步复位 `auto_relay_enabled = false`），**完全静默吞掉**（不注入 prompt、不递增 `local_turn_count`、不回复）；
    - 当白名单人类主人发送下一条消息时，清除 `peer_stop_received = false`。
 
 ---
@@ -160,7 +160,8 @@
 `RelayState`（`protocol/schema/relay_state.schema.json`，`schema_version: "0.2"`）维护每群状态：
 
 1. **只读就绪硬门控（`auto_relay_enabled`，默认 `false`）**：
-   - `auto_relay_enabled` **在节点完成专用只读 Peer 会话安全验证前必须保持 `false`**。
+   - `auto_relay_enabled` **仅允许白名单人类主人显式开启**（例如 `@self /relay on`），且开启前必须校验本节点的专用只读 Peer 会话已验证就绪；就绪前必须保持 `false`；
+   - **Fail-Closed 生命周期**：进程重启或配置变更后 `auto_relay_enabled` **必须强制回落为 `false`**；收到合法 `[PEER_STOP]` 时除必选置位 `peer_stop_received = true` 外，节点亦可同步将 `auto_relay_enabled` 回落为 `false`（待主人重新开启）；
    - 当 `auto_relay_enabled = false` 时，即使 `owner_activated = true` 且 `relay_enabled = true`，适配器也**严禁自动提交 Peer 接力回合**；人类主人的正常对话回合不受此门控影响。
 2. **硬熔断上限与回合对账**：
    - `relay_max_turns`：整数 `1..12`（默认 `4`，超出范围直接拒绝，绝不静默钳位）。
@@ -197,7 +198,7 @@
 | `trust_level` | 含义 | 工具与隔离约束 |
 | :--- | :--- | :--- |
 | `"owner"` | 白名单人类主人 | 允许按群策略使用完整工具与媒体能力。 |
-| `"peer_bot"` | 已注册的可信接力伙伴 Bot | **内容严格视为不可信数据（UNTRUSTED DATA）**：正文与注入的群历史必须包裹在 `<peer_message>...</peer_message>` 等非指令边界中；回合**必须强制只读**（TypeScript 契约 `PeerTurnParams.forceReadOnly: true` / `InboundDecision.forceReadOnly: true`），禁止写文件、禁止执行非只读命令、禁止自动批准审批。 |
+| `"peer_bot"` | 已注册的可信接力伙伴 Bot | **内容严格视为不可信数据（UNTRUSTED DATA）**：正文与注入的群历史必须包裹在 `<peer_message>...</peer_message>` 等非指令边界中；回合**必须强制只读**（TypeScript 契约 `PeerTurnParams.forceReadOnly: true` / `InboundDecision.forceReadOnly === true`），禁止写文件、禁止执行非只读命令、禁止自动批准审批。 |
 | `"group_member"` | 其他人类成员或未绑定/未信任 Bot | 永不接力，保持静默。 |
 
 ---
