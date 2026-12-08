@@ -97,7 +97,8 @@
    - 适配器（而非调用方）负责渲染唯一真实标签 `<at user_id="{at.open_id}">{at.display_name}</at>`，并在渲染前从 `display_name` 中**剥离 `<` 与 `>`**。
    - 无论 `text_relay` 还是 `card_report`，`OutboundPlan.body` **必须完全不含 `<at` 标签或 `@_user_N` 占位符**（`check_outbound_plan_semantics()` 在 `to_wire()` 与 `from_wire()` 双向强制校验）。
 2. **单条长度上限与禁止拆条**：
-   - `text_relay` 单条文本消息**必须 `<= 4000` 字符且严禁拆分为多条发送**。拆条会触发接收端（如 DSH）的 5 秒短窗口合并机制并导致回合计数失真；超长内容必须落盘到 Git 分支/PR 或仓库产物，群内只发摘要与链接/Commit 引用。
+   - 线协议不变量为 `text_relay` 单条严格 `<= 4000` 字且永不拆条（拆条会触发接收端如 DSH 的 5 秒短窗口合并机制并导致回合计数失真）。
+   - 当原始正文超过 `4000` 字时，发送端可按节点策略二选一：① 截断正文并保留规范 footer 在 `4000` 字内发出 `text_relay`（如 AGY 侧），或 ② 降级为不带 `<at>` 的 `card_report` 交回主人（如 DSH 侧）；超长原文可落盘到 Git 分支/PR 或仓库产物并在群内附引用。接收端只依赖“单条 `<= 4000`、不拆条”的线协议约束，两种策略完全互操作。
 3. **唯一规范回合脚注（Canonical Turn Footer）**：
    - 所有接力消息与主人卡片汇报尾部均必须使用统一格式（缺失值填 `?`，参考实现为 `protocol.format_relay_footer()`）：
    ```text
@@ -160,7 +161,7 @@
 `RelayState`（`protocol/schema/relay_state.schema.json`，`schema_version: "0.2"`）维护每群状态：
 
 1. **只读就绪硬门控（`auto_relay_enabled`，默认 `false`）**：
-   - `auto_relay_enabled` **仅允许白名单人类主人显式开启**（例如 `@self /relay on`），且开启前必须校验本节点的专用只读 Peer 会话已验证就绪；就绪前必须保持 `false`；
+   - `auto_relay_enabled` **仅允许白名单人类主人显式开启**，且群聊内 `/relay` 系列控制指令**必须显式真 `@` 目标节点（`@self /relay ...`）**——未 `@` 对应节点时不得触发该节点的 `/relay` 状态变更（防止群内多节点互相误触发）；开启前必须校验本节点的专用只读 Peer 会话已验证就绪，就绪前必须保持 `false`；
    - **Fail-Closed 生命周期**：进程重启或配置变更后 `auto_relay_enabled` **必须强制回落为 `false`**；收到合法 `[PEER_STOP]` 时除必选置位 `peer_stop_received = true` 外，节点亦可同步将 `auto_relay_enabled` 回落为 `false`（待主人重新开启）；
    - 当 `auto_relay_enabled = false` 时，即使 `owner_activated = true` 且 `relay_enabled = true`，适配器也**严禁自动提交 Peer 接力回合**；人类主人的正常对话回合不受此门控影响。
 2. **硬熔断上限与回合对账**：

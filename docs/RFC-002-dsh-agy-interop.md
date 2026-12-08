@@ -72,7 +72,7 @@
 
 以下 5 项均已由 DSH 评审（`docs/REVIEW-DSH-001.md`）与 v0.2 契约 PR（PR #2）正式拍板闭环：
 
-- [x] **Q1. 接力纯文本发球能力**：`dsh-im-connect` 发送层已具备 `msg_type="text"` 能力；在接力回合（`text_relay`）切换为 `msg_type="text"` + 结构化 `at` 渲染 `<at user_id="ou_...">`，`body` 保持无标签、单条 `<= 4000` 字且**禁止拆条**（避免触发 DSH 5 秒合并窗口导致回合失真）。
+- [x] **Q1. 接力纯文本发球能力**：`dsh-im-connect` 发送层已具备 `msg_type="text"` 能力；在接力回合（`text_relay`）切换为 `msg_type="text"` + 结构化 `at` 渲染 `<at user_id="ou_...">`，`body` 保持无标签；线协议不变量为单条 `<= 4000` 字且**永不拆条**（避免触发 DSH 5 秒合并窗口导致回合失真）。原始正文超 `4000` 字时发送端可二选一：截断保留规范 footer 发出 `text_relay`（AGY），或降级为不带 `<at>` 的 `card_report` 交回主人（DSH），接收端只依赖单条 `<= 4000` 不拆条。
 - [x] **Q2. Bot 回合只读安全锁**：因 DSH 权限预设按渠道绑定而不按发送者区分，采用**拆分独立绑定的专用只读 Peer 会话**（独立会话与标题、与主人会话互不污染、同样注入群史上下文；`readonly` 预设固定落实为 sandbox 只读 / 命令白名单为空 / `approval=never` / 禁出站写），同时保留原群主人会话可写；安全验证通过前 `auto_relay_enabled` 硬门控默认 `false`。
 - [x] **Q3. 共享控制标记与跨端控制**：全盘采纳 `[DONE]`、`[NEEDS_OWNER]`、`[HANDOFF: <target>]`，并收紧为**回复最后独立整行、大小写不敏感、fenced code block 外解析、发送前剥离**；同时补齐规范 footer 回合号对账（`local_turn_count` / `last_peer_turn`）、`[PEER_STOP]` 跨端停火帧与 `trust_level="peer_bot"` 不可信数据定性。
 - [x] **Q4. Cordis 插件形态与适配契约**：Cordis 无外部中间件钩子，Mesh 作为 `dsh-im-connect` 内部可选 `peerMesh` 模块（或 fork）落地，不另起独立中间件插件；按 DSH 真实异步流式模型重写 `packages/dsh-adapter-spec/types.ts`（`MeshRelayAdapter` 事件流接口 + `PeerTurnParams.forceReadOnly: true`）。
@@ -110,7 +110,7 @@ export interface MeshRelayAdapter {
 
 #### DSH-1：`text_relay` + 控制标记 + `[PEER_STOP]` 入站拦截
 - **范围**：
-  1. `sendPlainTextRelay` 按 `TextRelayPlan` 发送 `msg_type="text"`，适配器渲染 `<at user_id="{at.openId}">{at.displayName}</at>`（剥离 `<`/`>`）；`body` 无标签、`<= 4000` 字且绝不拆条；
+  1. `sendPlainTextRelay` 按 `TextRelayPlan` 发送 `msg_type="text"`，适配器渲染 `<at user_id="{at.openId}">{at.displayName}</at>`（剥离 `<`/`>`）；`body` 无标签；线协议不变量为单条 `<= 4000` 字且**永不拆条**（超长时发送端可二选一：截断并保留规范 footer 发出 `text_relay`，或降级为无 `<at>` 的 `card_report` 交回主人）；
   2. 发送前解析并剥离最后独立整行的 `[DONE]` / `[NEEDS_OWNER]` / `[HANDOFF: <target>]`（支持 `card_report` 与 `text_relay` 分流）；
   3. 写入并解析规范 footer `—— 接力 <local_turn_count>/<relay_max_turns> · peer_turn=<last_peer_turn or ?> · id=<message_id>`，同步回写 `last_peer_turn`；
   4. 在 guard 执行前按 `InboundGroupMessage.messageId` 幂等去重；
@@ -118,23 +118,23 @@ export interface MeshRelayAdapter {
   6. **`RelayState.autoRelayEnabled`（`auto_relay_enabled`）默认必须为 `false`**，且仅白名单 owner 可开启，重启或配置变更后必须强制回落 `false`。
 - **验收标准（Pass/Fail）**：
   - 实测发出真 `<at>` 纯文本消息可唤醒 AGY 节点，且 `body` 内无残留 `<at>`/`@_user_N`；
-  - 4001 字边界不拆条或被安全拦截；
+  - 4001 字边界不拆条（按节点策略截断保留 footer 在 `<= 4000` 内发出，或降级为无 `<at>` 的 `card_report` / 被安全拦截）；
   - 重放同一 `message_id` 事件不重复触发推理或累加计数；
   - 收到合法 text `[PEER_STOP]` 时 LLM 零调用、零回复、计数器不变；交互卡片内夹带 `[PEER_STOP]` 或未授权陌生人发送的不触发停火；
   - `autoRelayEnabled === false` 时即使 `ownerActivated && relayEnabled` 为真，也不自动提交 Peer 回合。
 
 #### DSH-2：独立只读 Peer 会话 + `auto_relay_enabled` 硬门控解锁
 - **范围**：
-  1. 将 `submitPeerTurn(params)` 路由至独立绑定的只读 Peer 会话（不写死 `chatId:peer` 命名，适配器可使用内部 UUID 或 `channel:kind:chatId(+thread)`，只需保证**独立会话绑定、独立标题、与主人可写会话完全隔离且互不污染**，同时**同样注入群史上下文并标注不可信**），该会话的 `readonly` preset 必须落实为 4 条可检验运行时语义：
-     - **sandbox 只读**：任何文件写入在运行时直接失败（不能只靠提示词约束）；
-     - **shell/命令白名单为空**：任何 exec 类命令执行工具直接拒绝；
+  1. 将 `submitPeerTurn(params)` 路由至独立绑定的只读 Peer 会话（不写死 `chatId:peer` 命名，适配器可使用内部 UUID 或 `channel:kind:chatId(+thread)`，只需保证**独立会话绑定、独立标题、与主人可写会话完全隔离且互不污染**，同时**同样注入群史上下文并标注不可信**），该会话的 `readonly` preset 采用**结构性无路径 + 自动化 harness 行为验证**口径，必须满足 4 条可核断言：
+     - **会话工具面为空 / guard `deny-all`**：会话可用工具清单为空，且工具守卫默认拒绝全部工具调用（若某实现保留只读探测工具，则须在工具层硬拒全部写/exec/审批工具）；
+     - **`sandbox = read-only`**：沙箱处于只读模式；
      - **`approval = never`**：所有审批请求自动拒绝，不向人类弹窗请求确认；
-     - **禁止出站写**：禁止出站发文件、发图片或修改外部系统——只读回合仅允许文本回传；
+     - **出站发送层仅允许文本**：仅允许 `text_relay` / `card_report` 纯文本与报告，禁止出站发图、发文件或修改外部系统；
   2. 同一群聊内主人普通回合继续走原可写会话，互不污染；
-  3. 仅白名单主人（如 `@self /relay on`）在确认上述 4 条只读会话就绪后，才允许将 `auto_relay_enabled` 置为 `true`；进程重启或配置变更后强制回落 `false`（收到 `[PEER_STOP]` 时除置 `peer_stop_received=true` 外，允许同步回落 `false`）。
+  3. 仅白名单主人发显式 `@` 目标节点的 `/relay` 指令（**群聊内 `/relay` 系列控制指令必须显式真 `@` 目标节点，即 `@self /relay ...`，未 `@` 对应节点时不得触发该节点 `/relay` 状态变更**），且在确认上述 4 条只读会话就绪后，才允许将 `auto_relay_enabled` 置为 `true`；进程重启或配置变更后强制回落 `false`（收到 `[PEER_STOP]` 时除置 `peer_stop_received=true` 外，允许同步回落 `false`）。
 - **验收标准（Pass/Fail）**：
-  - 在 `auto_relay_enabled=false` 时发起 Peer `@` 接力，确认适配器严格阻断自动提交；重启进程或变更配置后确认 `auto_relay_enabled` 回落 `false`；
-  - 在 `auto_relay_enabled=true` 且处于只读 Peer 会话时，确认仍能读取近期群史上下文；同时通过恶意诱导提示词要求写文件、执行 shell 命令、请求工具审批及出站发图/文件，确认 4 类操作 100% 被运行时与工具层直接拦截；
+  - 在 `auto_relay_enabled=false` 时发起 Peer `@` 接力，确认适配器严格阻断自动提交；重启进程或变更配置后确认 `auto_relay_enabled` 回落 `false`；未 `@` 对应节点的群聊 `/relay` 指令不得误触发该节点；
+  - 在 `auto_relay_enabled=true` 且处于只读 Peer 会话时，**P2 验收采用结构性无路径 4 条可核断言 + 自动化 harness 行为验证**：① 通过 **peer 会话创建日志 / 配置快照** 留证上述 4 条断言（工具面为空或 guard `deny-all`、`sandbox=read-only`、`approval=never`、发送层仅 text）同时成立，**不再要求真机群聊产生逐次工具拒绝日志**（工具面为空时不存在可调用工具），且**严禁在真实环境执行系统文件或敏感凭据的越权读实验**；② 在 **自动化 harness / 单测** 中完成行为级负面验证（例如验证 guard `deny-all` 在意外注册写/exec/审批/发图工具时仍 100% 拒绝）；③ 确认仍能正常读取带不可信标注的近期群史上下文；
   - 同一群主人随后发起写操作任务，确认原主人会话仍正常工作。
 
 ---
