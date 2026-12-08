@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feishu-agent-mesh"
-version = "0.1.0-alpha.1"
+version = "0.2.0.dev0"
 description = "Thin-channel Feishu multi-agent collaboration protocol & reference core for Antigravity (AGY) and DeepSeek Harness (DSH)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -13,3 +13,10 @@ dependencies = []
 
 [tool.setuptools.packages.find]
 where = ["packages/core-py"]
+
+# The wire layer validates against its OWN bundled copy of the contract, so an
+# installed wheel must ship protocol/schema/*.schema.json inside the package.
+# build.py mirrors the repo schemas here byte-for-byte; build.py --check fails
+# when the two drift.
+[tool.setuptools.package-data]
+feishu_agent_mesh = ["schema/*.schema.json"]

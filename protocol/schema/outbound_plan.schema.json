@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ddt2501/feishu-agent-mesh/protocol/schema/outbound_plan.schema.json",
+  "title": "Feishu Agent Mesh Outbound Plan",
+  "description": "Dual-mode outbound delivery plan. `text_relay` MUST send Feishu plain text (`msg_type=text`) with a real `<at user_id=\"...\">` tag because interactive cards do not trigger peer @ callbacks; `card_report` reports to the human owner and MUST NOT contain an `<at>` tag. `[PEER_STOP]` is a separate plain-text control frame whose exact outbound wire form is `<at user_id=\"ou_...\">名字</at>\\n[PEER_STOP]` (one `msg_type=text` message, no card, no extra prose). Feishu rewrites that tag to an `@_user_N` placeholder before the receiver sees it, so the inbound form is `@_user_N\\n[PEER_STOP]` plus the event's `mentions[]`; `protocol.parse_peer_stop(text, mentions=..., self_open_id=...)` accepts both forms (the inbound form needs exactly one resolved `ou_...` mention, matching `self_open_id` when supplied). The receiver MUST match it at the inbound layer BEFORE any LLM call, set `RelayState.peer_stop_received=true`, swallow it silently (no prompt, no counter increment), and clear the flag on the owner's next message.",
+  "type": "object",
+  "required": ["schema_version", "delivery_mode", "body", "marker", "footer"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.2"
+    },
+    "delivery_mode": {
+      "title": "DeliveryMode",
+      "type": "string",
+      "enum": ["text_relay", "card_report"],
+      "description": "text_relay = plain-text message with a real `<at>` to wake a peer bot; card_report = rich Card 2.0 to the human owner with NO `<at>`."
+    },
+    "body": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Message body WITHOUT any `<at>` tag. The plan carries the relay target in `at` and the adapter (not the caller) renders exactly one real `<at user_id=\"{at.open_id}\">{at.display_name}</at>` when sending. `body` MUST NOT contain `<at>` or `@_user_N` placeholders in either mode; the reference core strips mention residue before building the plan."
+    },
+    "at": {
+      "$ref": "#/$defs/AtTarget",
+      "description": "Structured relay target. REQUIRED when `delivery_mode=text_relay`; MUST be absent for `card_report`. The adapter (not the caller) renders the real `<at user_id=...>` so escaping cannot drift between nodes."
+    },
+    "marker": {
+      "title": "ControlMarker",
+      "type": "string",
+      "enum": ["none", "done", "needs_owner", "handoff"],
+      "description": "Protocol control marker parsed from the LAST standalone line of the model reply (whole line, case-insensitive, stripped before sending). `handoff` moves the baton to the named target; `done`/`needs_owner` end the relay and report to the owner."
+    },
+    "footer": {
+      "type": "string",
+      "description": "Human-readable footer appended to the message. For peer turns it MUST carry the canonical turn footer `—— 接力 <local_turn_count>/<relay_max_turns> · peer_turn=<last_peer_turn or ?> · id=<message_id>`, so the receiver can reconcile counters after lost or replayed messages. Owner card reports include the same turn numbers."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "delivery_mode": { "const": "text_relay" } },
+        "required": ["delivery_mode"]
+      },
+      "then": { "required": ["at"] }
+    },
+    {
+      "if": {
+        "properties": { "delivery_mode": { "const": "card_report" } },
+        "required": ["delivery_mode"]
+      },
+      "then": {
+        "properties": { "at": false }
+      }
+    }
+  ],
+  "$defs": {
+    "AtTarget": {
+      "title": "AtTarget",
+      "description": "Structured `<at>` target for a text relay.",
+      "type": "object",
+      "required": ["open_id", "display_name"],
+      "additionalProperties": false,
+      "properties": {
+        "open_id": {
+          "type": "string",
+          "pattern": "^ou_[A-Za-z0-9_-]+$",
+          "description": "Peer bot open_id in THIS app's scope."
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Text shown inside the `<at>` tag; the adapter MUST strip `<` and `>` before rendering."
+        }
+      }
+    }
+  }
+}

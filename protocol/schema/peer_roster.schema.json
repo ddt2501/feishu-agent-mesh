@@ -1,63 +1,100 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ddt2501/feishu-agent-mesh/protocol/schema/peer_roster.schema.json",
-  "title": "Feishu Agent Mesh Local Peer Roster",
-  "description": "App-scoped peer bot directory for a single Feishu chat. Because Feishu open_id values are scoped per app_id, each node MUST maintain its own local mapping and never share raw open_ids across apps.",
+  "title": "Feishu Agent Mesh Peer Roster",
+  "description": "Application-level peer roster persisted per `self_app_id` (Feishu open_ids are scoped per app_id, so a node MUST keep one roster per app and never share raw open_ids across apps). `peers` is the global directory; optional `chat_overrides` adds per-chat defaults and trust overrides keyed by `chat_id`. A chat without an override falls back to the global directory.",
   "type": "object",
-  "required": ["schema_version", "local_app_id", "chat_id", "peers"],
+  "required": ["schema_version", "self_app_id", "peers"],
   "additionalProperties": false,
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "0.1"
+      "const": "0.2"
     },
-    "local_app_id": {
+    "self_app_id": {
       "type": "string",
-      "description": "The Feishu app_id (cli_...) owning this local view of open_ids."
-    },
-    "chat_id": {
-      "type": "string",
-      "description": "Feishu group chat_id (oc_...)."
+      "pattern": "^cli_[A-Za-z0-9_-]+$",
+      "description": "Feishu app_id (cli_...) that owns this local view of every open_id in `peers`. Renamed from v0.1 `local_app_id`."
     },
     "peers": {
       "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["logical_id", "display_name", "local_open_id"],
-        "additionalProperties": false,
-        "properties": {
-          "logical_id": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9._-]{1,47}$",
-            "description": "Stable cross-node logical identifier (e.g. 'agy-kiminai', 'dsh-dafeiyu')."
-          },
-          "display_name": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 48
-          },
-          "runtime": {
-            "type": "string",
-            "enum": ["antigravity", "deepseek-harness", "openclaw", "custom"]
-          },
-          "aliases": {
-            "type": "array",
-            "items": { "type": "string" },
-            "default": []
-          },
-          "local_open_id": {
-            "type": "string",
-            "pattern": "^ou_[A-Za-z0-9_-]+$",
-            "description": "Peer bot open_id strictly in THIS node's app_id scope."
-          },
-          "local_app_id": {
-            "type": "string",
-            "description": "Optional peer app_id (cli_...) if reported in app-sent Feishu events."
-          },
-          "trusted_for_relay": {
-            "type": "boolean",
-            "default": true
-          }
+      "items": { "$ref": "#/$defs/PeerIdentity" },
+      "description": "Global peer directory for this app. Each peer's `local_open_id` is resolved strictly within `self_app_id`; `logical_id` MUST be unique across the array."
+    },
+    "chat_overrides": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ChatOverride" },
+      "default": [],
+      "description": "Optional per-chat overrides. At most one entry per `chat_id` (unique key); unknown chats fall back to the global `peers` directory."
+    }
+  },
+  "$defs": {
+    "PeerIdentity": {
+      "title": "PeerIdentity",
+      "description": "A single peer agent as seen from THIS app_id's open_id scope.",
+      "type": "object",
+      "required": ["logical_id", "display_name", "local_open_id"],
+      "additionalProperties": false,
+      "properties": {
+        "logical_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,47}$",
+          "description": "Stable cross-node logical identifier (e.g. 'agy-kiminai', 'dsh-dafeiyu'). Unique within the roster."
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "local_open_id": {
+          "type": "string",
+          "pattern": "^ou_[A-Za-z0-9_-]+$",
+          "description": "Peer bot open_id strictly in THIS app_id's scope. Never reuse or share it across apps."
+        },
+        "peer_app_id": {
+          "type": "string",
+          "pattern": "^cli_[A-Za-z0-9_-]+$",
+          "description": "Optional peer app_id (cli_...) used as a fallback matcher when Feishu reports an app-sent event with sender_id=cli_... (or empty). Renamed from v0.1 `local_app_id`, which was ambiguous: it is the PEER's app_id, not ours."
+        },
+        "runtime": {
+          "title": "AgentRuntime",
+          "type": "string",
+          "enum": ["antigravity", "deepseek-harness", "openclaw", "custom"],
+          "default": "custom",
+          "description": "Peer runtime family. Informational only; it never grants relay trust or write access."
+        },
+        "aliases": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Additional resolution aliases for HANDOFF targets (case-insensitive)."
+        },
+        "trusted_for_relay": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether this peer may trigger relay turns. Peer turns are always read-only regardless of this flag."
+        }
+      }
+    },
+    "ChatOverride": {
+      "title": "ChatOverride",
+      "description": "Per-chat relay override for an app-level roster.",
+      "type": "object",
+      "required": ["chat_id"],
+      "additionalProperties": false,
+      "properties": {
+        "chat_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Feishu group chat_id (oc_...). Unique across `chat_overrides` (unique key)."
+        },
+        "default_peer_logical_id": {
+          "type": "string",
+          "description": "Logical id of the peer to relay to by default in this chat. MUST resolve in the roster `peers` array."
+        },
+        "trusted_for_relay": {
+          "type": "boolean",
+          "description": "Per-chat relay trust override. When omitted, the peer-level `trusted_for_relay` value wins."
         }
       }
     }

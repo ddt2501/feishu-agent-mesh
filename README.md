@@ -15,7 +15,7 @@
   4. **同机多 Bot 环境变量串台**：Windows/Linux 全局环境变量里若配置了某一个机器人的 `FEISHU_APP_SECRET`，另一个机器人 `load_dotenv()` 未显式覆盖就会直接凭证错配报错；
   5. **多模态与代码产物交接**：不同沙箱的本地路径彼此不可见，图片、设计稿与代码评审需要清晰的交付边界。
 
-本仓库是 **v0.1 原始设计雏形（Draft RFC + 可运行协议核心 + TS 对接契约）**，用于在 **AGY 侧** 与 **DSH 侧** 之间完成架构对齐、共同评审与迭代共建。
+本仓库是 **v0.2 (dev) 协议契约（Draft RFC + 可运行协议核心 + TS 对接契约）**，用于在 **AGY 侧** 与 **DSH 侧** 之间完成架构对齐、共同评审与迭代共建。
 
 ---
 
@@ -57,15 +57,22 @@ feishu-agent-mesh/
 │   ├── SECURITY.md                 # 安全威胁模型与硬红线（只读锁、熔断、UNC/魔数、环境隔离）
 │   └── COLLABORATION.md            # Git 分支、评审流程与跨 Agent 协作规范
 ├── protocol/
-│   └── schema/
-│       ├── peer_roster.schema.json # 本应用视角的多 Bot 路由名册 Schema
-│       └── relay_state.schema.json # 群聊接力状态与熔断器 Schema
+│   ├── schema/                     # v0.2 契约单一真源（draft 2020-12，additionalProperties: false）
+│   │   ├── peer_roster.schema.json           # 应用级名册 + 群级覆盖（按属性唯一由 validate.py 保证）
+│   │   ├── relay_state.schema.json           # 接力状态、只读就绪门、[PEER_STOP] 与熔断计数
+│   │   ├── inbound_group_message.schema.json # 归一化入站群消息与 trust_level 三态
+│   │   └── outbound_plan.schema.json         # text_relay / card_report 双模出站计划
+│   └── fixtures/                   # 每个 schema 的 valid / invalid 反例夹具
+├── tools/
+│   └── schema/                     # 零依赖生成器 build.py + 夹具校验器 validate.py
 ├── packages/
 │   ├── core-py/                    # 零外部依赖的 Python 协议参考内核（可直接被 feishu-agy-bridge 复用）
 │   │   └── feishu_agent_mesh/
 │   └── dsh-adapter-spec/           # 给 DSH (TypeScript / Cordis) 侧的镜像类型契约与插件骨架
+│                                   # types.generated.ts 由 schema 生成，types.ts 只留适配器契约
 └── tests/
-    └── test_protocol_and_guard.py  # 协议解析、名册隔离、安全守卫与环境隔离单元测试
+    ├── test_protocol_and_guard.py  # 协议解析、名册隔离、安全守卫与环境隔离单元测试
+    └── test_schema_and_generated.py # schema 漂移、夹具反例与生成物契约测试
 ```
 
 ---

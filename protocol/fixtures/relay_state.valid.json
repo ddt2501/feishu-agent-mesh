@@ -1,0 +1,13 @@
+{
+  "schema_version": "0.2",
+  "chat_id": "oc_group_demo",
+  "owner_activated": true,
+  "relay_enabled": true,
+  "auto_relay_enabled": false,
+  "relay_max_turns": 4,
+  "local_turn_count": 2,
+  "last_peer_turn": 2,
+  "peer_stop_received": false,
+  "last_speaker_logical_id": "dsh-dafeiyu",
+  "default_peer_logical_id": "dsh-dafeiyu"
+}

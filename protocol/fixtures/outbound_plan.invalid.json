@@ -1,0 +1,7 @@
+{
+  "schema_version": "0.2",
+  "delivery_mode": "text_relay",
+  "body": "同意方案 A，补充第二点。",
+  "marker": "handoff",
+  "footer": "—— 接力 2/4 · peer_turn=2 · id=om_peer_reply_001"
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": "0.2",
+  "self_app_id": "cli_agy_node",
+  "peers": [
+    {
+      "logical_id": "dsh-dafeiyu",
+      "display_name": "大肥鱼",
+      "local_open_id": "ou_dsh_seen_by_agy",
+      "peer_app_id": "cli_dsh_node",
+      "runtime": "deepseek-harness",
+      "aliases": ["DSH", "DeepSeek"],
+      "trusted_for_relay": true
+    }
+  ],
+  "chat_overrides": [
+    {
+      "chat_id": "oc_group_demo",
+      "default_peer_logical_id": "dsh-dafeiyu",
+      "trusted_for_relay": true
+    }
+  ]
+}

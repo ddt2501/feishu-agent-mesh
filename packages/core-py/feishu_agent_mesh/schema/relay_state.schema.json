@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ddt2501/feishu-agent-mesh/protocol/schema/relay_state.schema.json",
+  "title": "Feishu Agent Mesh Relay State",
+  "description": "Per-group relay state, owner activation, read-only readiness gate, cross-node stop flag, and circuit breaker counters. `local_turn_count` is node-local: the sender is authoritative and the receiver reconciles from the canonical turn footer carried by `OutboundPlan.footer`.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "chat_id",
+    "owner_activated",
+    "relay_enabled",
+    "auto_relay_enabled",
+    "relay_max_turns",
+    "local_turn_count"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.2"
+    },
+    "chat_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Feishu group chat_id (oc_...)."
+    },
+    "owner_activated": {
+      "type": "boolean",
+      "description": "Must be set true by a whitelisted human owner before any peer bot turn can run. A plain owner message in the group may set it silently."
+    },
+    "relay_enabled": {
+      "type": "boolean",
+      "description": "Owner-controlled relay switch. The owner command `/stop` MUST set it false, reset `local_turn_count` to 0, and send a `[PEER_STOP]` control frame to the peer."
+    },
+    "auto_relay_enabled": {
+      "type": "boolean",
+      "default": false,
+      "description": "HARD GATE: MUST remain false until this node's dedicated read-only peer session is verified ready. When false the adapter MUST NOT auto-submit peer turns even if `owner_activated` and `relay_enabled` are true; a normal owner turn is unaffected."
+    },
+    "relay_max_turns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 12,
+      "description": "Hard circuit-breaker cap per owner activation window (default 4). Never exceed 12."
+    },
+    "local_turn_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of peer turns consumed from THIS node's perspective (never above `relay_max_turns`). Only the node currently sending increments it; the receiving node reconciles from the sender's footer and MUST NOT double count. Canonical turn footer: `—— 接力 <local_turn_count>/<relay_max_turns> · peer_turn=<last_peer_turn or ?> · id=<message_id>`. Renamed from v0.1 `relay_turn_count` to make clear it is node-local."
+    },
+    "last_peer_turn": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "Peer turn number last observed in the peer's turn footer (`peer_turn=...`), or null before the first peer footer is seen. Used to reconcile `local_turn_count` after lost, duplicated, or replayed messages. Kept as a separate integer so a receiver never overwrites its own counter blindly."
+    },
+    "peer_stop_received": {
+      "type": "boolean",
+      "default": false,
+      "description": "Set true when a trusted peer sends the `[PEER_STOP]` control frame (outbound `<at user_id=\"ou_...\">名字</at>\\n[PEER_STOP]`, or Feishu inbound `@_user_N\\n[PEER_STOP]` plus `mentions[]`). The receiver MUST intercept it at the inbound layer BEFORE any LLM call, set this flag, and silently stop firing relay turns (no counter increment, no wake-up). The next owner message clears it."
+    },
+    "last_speaker_logical_id": {
+      "type": "string",
+      "description": "Logical id of the peer that spoke last, for display/round-robin hints only."
+    },
+    "default_peer_logical_id": {
+      "type": "string",
+      "description": "Chat-level default relay target. A `chat_overrides` entry in the roster takes precedence."
+    }
+  }
+}

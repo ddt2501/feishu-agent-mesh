@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from .models import (
+    AtTarget,
     ControlMarker,
     InboundDecision,
     InboundMessage,
@@ -14,7 +15,7 @@ from .models import (
     RelayPolicy,
     RelayState,
 )
-from .protocol import format_text_relay_message, parse_control_markers
+from .protocol import clean_mention_text, format_relay_footer, parse_control_markers
 
 
 class MeshRelayGuard:
@@ -132,42 +133,50 @@ class MeshRelayGuard:
         *,
         incoming_peer: Optional[PeerIdentity],
         turn_index: int,
+        message_id: Optional[str] = None,
     ) -> OutboundPlan:
-        """Convert an agent's peer-turn output into either a plain-text <at> relay or a Card report."""
+        """Convert an agent's peer-turn output into a text relay or a Card report.
+
+        The plan NEVER embeds an ``<at>`` tag in ``body``:
+
+        * ``text_relay`` carries the target in ``at`` and the adapter renders
+          ``<at user_id="{at.open_id}">{at.display_name}</at>``;
+        * ``card_report`` carries no ``at`` and reports to the human owner.
+
+        Every footer comes from the single canonical
+        :func:`feishu_agent_mesh.protocol.format_relay_footer`; card reports
+        prefix a human reason line. ``message_id``/``state.last_peer_turn`` fill
+        the canonical ``id=``/``peer_turn=`` slots (``?`` when unknown).
+        """
         cleaned, marker, handoff_target = parse_control_markers(raw_reply)
-        body = cleaned or "✅ 双方已达成共识，等待主人确认。"
+        # Strip any residual <at> / @_user_N mention so neither mode can leak a
+        # tag into `body` (the card_report contract forbids it outright).
+        body = clean_mention_text(cleaned) or "✅ 双方已达成共识，等待主人确认。"
         is_final_turn = turn_index >= state.relay_max_turns
 
         if not state.relay_enabled:
-            return OutboundPlan(
-                delivery_mode="card_report",
-                body=body,
-                marker=marker,
-                footer_reason="已按 /stop 暂停接力",
+            return self._card_report(
+                body, marker, "已按 /stop 暂停接力", state, turn_index, message_id
             )
 
         if marker == ControlMarker.DONE:
-            return OutboundPlan(
-                delivery_mode="card_report",
-                body=body,
-                marker=marker,
-                footer_reason=f"双方已收敛 · 第 {turn_index}/{state.relay_max_turns} 轮",
+            return self._card_report(
+                body, marker, "双方已收敛，等待主人确认", state, turn_index, message_id
             )
 
         if marker == ControlMarker.NEEDS_OWNER:
-            return OutboundPlan(
-                delivery_mode="card_report",
-                body=body,
-                marker=marker,
-                footer_reason=f"等待主人拍板 · 第 {turn_index}/{state.relay_max_turns} 轮",
+            return self._card_report(
+                body, marker, "等待主人拍板", state, turn_index, message_id
             )
 
         if is_final_turn:
-            return OutboundPlan(
-                delivery_mode="card_report",
-                body=body,
-                marker=marker,
-                footer_reason=f"已达熔断上限 {turn_index}/{state.relay_max_turns} 轮 · 等待主人拍板",
+            return self._card_report(
+                body,
+                marker,
+                "已达熔断上限，等待主人拍板",
+                state,
+                turn_index,
+                message_id,
             )
 
         # Determine next peer target
@@ -175,33 +184,68 @@ class MeshRelayGuard:
         if marker == ControlMarker.HANDOFF and handoff_target:
             next_peer = roster.resolve_target(handoff_target)
             if next_peer is None or not next_peer.trusted_for_relay:
-                return OutboundPlan(
-                    delivery_mode="card_report",
-                    body=body,
-                    marker=marker,
-                    footer_reason=f"未在本地名册找到交接目标 `{handoff_target}`，已转交主人处理",
+                return self._card_report(
+                    body,
+                    marker,
+                    f"未在本地名册找到交接目标 `{handoff_target}`，已转交主人处理",
+                    state,
+                    turn_index,
+                    message_id,
                 )
         else:
             next_peer = incoming_peer or roster.single_trusted_peer()
 
         if next_peer is None or not next_peer.local_open_id:
-            return OutboundPlan(
-                delivery_mode="card_report",
-                body=body,
-                marker=marker,
-                footer_reason="未解析到下一棒伙伴，已转为向主人汇报",
+            return self._card_report(
+                body,
+                marker,
+                "未解析到下一棒伙伴，已转为向主人汇报",
+                state,
+                turn_index,
+                message_id,
             )
 
-        relay_text = format_text_relay_message(
-            next_peer,
-            body,
-            turn_index=turn_index,
-            max_turns=state.relay_max_turns,
-        )
         return OutboundPlan(
             delivery_mode="text_relay",
-            body=relay_text,
+            body=body,
+            # Runtime-only convenience for the guard; `to_wire()` never emits it.
             target_peer=next_peer,
             marker=marker,
-            footer_reason=f"继续接力 {turn_index}/{state.relay_max_turns}",
+            footer=self._canonical_footer(state, turn_index, message_id),
+            at=AtTarget(
+                open_id=next_peer.local_open_id,
+                display_name=next_peer.display_name,
+            ),
+        )
+
+    def _canonical_footer(
+        self,
+        state: RelayState,
+        turn_index: int,
+        message_id: Optional[str],
+    ) -> str:
+        """The one canonical turn footer; never hand-write turn numbers."""
+        return format_relay_footer(
+            turn_index,
+            state.relay_max_turns,
+            peer_turn=state.last_peer_turn,
+            message_id=message_id,
+        )
+
+    def _card_report(
+        self,
+        body: str,
+        marker: ControlMarker,
+        reason: str,
+        state: RelayState,
+        turn_index: int,
+        message_id: Optional[str],
+    ) -> OutboundPlan:
+        """Owner-facing Card plan: human reason first, canonical footer below."""
+        footer = f"{reason}\n\n{self._canonical_footer(state, turn_index, message_id)}"
+        return OutboundPlan(
+            delivery_mode="card_report",
+            body=body,
+            marker=marker,
+            footer=footer,
         )

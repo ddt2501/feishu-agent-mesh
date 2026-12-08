@@ -1,61 +1,92 @@
 /**
- * Feishu Agent Mesh v0.1 — TypeScript Contract for DeepSeek Harness (DSH / Cordis)
+ * Feishu Agent Mesh v0.2 — TypeScript Contract for DeepSeek Harness (DSH / Cordis)
  *
- * Mirrors `protocol/schema/*.schema.json` and `packages/core-py/feishu_agent_mesh/models.py`.
- * Open for DSH-side review and refinement via PR.
+ * SINGLE SOURCE OF TRUTH: `protocol/schema/*.schema.json`.
+ * Every data shape below is re-exported from `types.generated.ts`, which is
+ * rendered by `python tools/schema/build.py`. Do not hand-edit field shapes:
+ * change the schema, regenerate, then verify with
+ * `python tools/schema/build.py --check`.
+ *
+ * Only the adapter interface and the guard-decision type stay handwritten:
+ * they describe DSH runtime behavior (event stream, submit semantics) that
+ * cannot be expressed in a data schema.
  */
 
-export type AgentRuntime = "antigravity" | "deepseek-harness" | "openclaw" | "custom";
+import type {
+  AtTarget,
+  OutboundPlan,
+  PeerIdentity,
+} from "./types.generated.js";
 
-export type ControlMarker = "none" | "done" | "needs_owner" | "handoff";
+export type {
+  AgentRuntime,
+  AtTarget,
+  ChatOverride,
+  ContentType,
+  ControlMarker,
+  DeliveryMode,
+  InboundGroupMessage,
+  Mention,
+  OutboundPlan,
+  PeerIdentity,
+  PeerRoster,
+  RelayState,
+  SenderType,
+  TrustLevel,
+} from "./types.generated.js";
 
-export interface PeerIdentity {
-  /** Stable cross-node logical ID (e.g. "agy-kiminai", "dsh-dafeiyu"). */
-  logicalId: string;
-  displayName: string;
-  /** Peer bot open_id strictly in THIS Feishu app's scope (never shared across apps). */
-  localOpenId: string;
-  runtime: AgentRuntime;
-  aliases: string[];
-  /** Optional peer app_id (cli_...) for Feishu app-sent event fallback matching. */
-  localAppId?: string;
-  trustedForRelay: boolean;
-}
+/**
+ * A `text_relay` plan: plain text with a real `<at>` target.
+ *
+ * Handwritten because the schema expresses the `at` ownership rule as an
+ * `if`/`then`/`allOf` conditional that the generator cannot turn into a
+ * discriminated type: a `text_relay` plan MUST carry `at`, a `card_report`
+ * MUST NOT. The adapter (never the caller) renders exactly one
+ * `<at user_id="{at.openId}">{at.displayName}</at>`; `body` is tag-free.
+ */
+export type TextRelayPlan = OutboundPlan & {
+  deliveryMode: "text_relay";
+  at: AtTarget;
+};
 
-export interface PeerRoster {
-  schemaVersion: "0.1";
-  localAppId: string;
-  chatId: string;
-  peers: PeerIdentity[];
-}
+/** A `card_report` plan: rich card for the human owner, never carries `at`. */
+export type CardReportPlan = OutboundPlan & {
+  deliveryMode: "card_report";
+  at?: undefined;
+};
 
-export interface RelayState {
-  schemaVersion: "0.1";
-  chatId: string;
-  /** Must be activated by a whitelisted human owner before peer relay can trigger. */
-  ownerActivated: boolean;
-  relayEnabled: boolean;
-  /** Hard circuit breaker cap (1..12, default 4). */
-  relayMaxTurns: number;
-  relayTurnCount: number;
-  lastSpeakerLogicalId?: string;
-  defaultPeerLogicalId?: string;
-}
+/**
+ * Narrowed `OutboundPlan` view handed to the mesh adapter.
+ *
+ * A `text_relay` plan MUST carry `at`; a `card_report` MUST NOT. The adapter
+ * renders the real `<at user_id="{at.openId}">{at.displayName}</at>` itself,
+ * so `body` never contains the tag.
+ */
+export type OutboundPlanForAdapter = TextRelayPlan | CardReportPlan;
 
-export interface InboundGroupMessage {
-  chatId: string;
-  messageId: string;
-  senderId: string;
-  senderType: "user" | "app" | "bot";
-  text: string;
-  mentionedSelf: boolean;
-  hasImages: boolean;
-}
+/**
+ * The exact plan shape for a `[PEER_STOP]` control frame.
+ *
+ * The frame is one plain-text Feishu message (`msg_type=text`), rendered by the
+ * adapter as `<at user_id="{at.openId}">{at.displayName}</at>\n[PEER_STOP]`.
+ * The receiver MUST intercept it at the inbound layer BEFORE any LLM call
+ * (`protocol.parse_peer_stop()`), set `RelayState.peerStopReceived`, and stay
+ * silent; it is never forwarded as a prompt nor counted as a turn.
+ */
+export type PeerStopPlan = TextRelayPlan & { body: "[PEER_STOP]" };
 
+/**
+ * Guard verdict for an incoming group message.
+ *
+ * Handwritten because it is derived runtime state, not a wire payload.
+ */
 export interface InboundDecision {
   action: "ignore" | "emergency_stop" | "owner_turn" | "peer_turn";
   reason: string;
-  /** MUST be true for all peer_turn executions (non-negotiable security redline). */
+  /**
+   * MUST be true for every `peer_turn` (non-negotiable security redline:
+   * peer bot content is untrusted data and the turn must run read-only).
+   */
   forceReadOnly: boolean;
   allowChatMediaMount: boolean;
   allowOutboundImages: boolean;
@@ -64,35 +95,119 @@ export interface InboundDecision {
   isFinalTurn: boolean;
 }
 
-export interface OutboundPlan {
+/**
+ * Parameters for submitting one peer-triggered reasoning turn.
+ *
+ * Handwritten: this is a DSH-side runtime call, not a protocol payload.
+ */
+export interface PeerTurnParams {
+  chatId: string;
   /**
-   * "text_relay"  -> MUST send plain text with `<at user_id="...">` to trigger peer bot.
-   * "card_report" -> MUST NOT include `<at>` tag; render rich Card 2.0 to human owner.
+   * Dedicated read-only peer session. DSH MUST route peer turns to a session
+   * whose permission preset forbids file writes and command execution and
+   * denies approvals, instead of reusing the owner's writable session.
    */
-  deliveryMode: "text_relay" | "card_report";
-  body: string;
-  targetPeer?: PeerIdentity;
-  marker: ControlMarker;
-  footerReason: string;
+  sessionId: string;
+  prompt: string;
+  /** MUST be the literal `true` for peer turns (compile-time security redline). */
+  forceReadOnly: true;
+  /** Inbound Feishu message_id, used for idempotency and footer reconciliation. */
+  messageId?: string;
+  /** Turn number observed in the sender's footer (`peer_turn=...`), if any. */
+  peerTurn?: number;
+  /** Abort/timeout budget for one peer turn, in milliseconds. */
+  timeoutMs?: number;
+  /**
+   * Cancellation token. Aborting it MUST cancel the in-flight turn and stop
+   * emitting events for it.
+   */
+  cancelToken?: AbortSignal;
 }
 
 /**
- * Minimal adapter interface a Cordis / DSH IM plugin should implement to join the mesh.
+ * Structured failure detail carried by a terminal `error` event.
+ */
+export interface TurnError {
+  /** Stable machine-readable code, e.g. `"peer_turn_timeout"`. */
+  code: string;
+  /** Human-readable message safe to show in an owner card. */
+  message: string;
+  /** True when retrying the same turn may succeed. */
+  retriable?: boolean;
+}
+
+/**
+ * Event emitted by `MeshRelayAdapter.onTurnEvent` for a submitted peer turn.
+ *
+ * Discriminated union so consumers cannot read `error` without narrowing on
+ * `type === "error"` (and cannot read `text` on an error event).
+ */
+export type TurnEvent =
+  | { type: "progress"; turnId: string; text: string }
+  | { type: "final"; turnId: string; text: string }
+  | { type: "error"; turnId: string; error: TurnError };
+
+/**
+ * Minimal adapter interface a Cordis / DSH IM plugin must implement to join
+ * the mesh. Peer turns are asynchronous: submit returns immediately with ids
+ * and progress/final/error arrive through the event callback.
+ *
+ * Outbound sends take a structured `OutboundPlanForAdapter`; the adapter owns
+ * the Feishu transport details (plain text vs card, real `<at>` rendering,
+ * `msg_type`). Callers never pass pre-rendered strings.
  */
 export interface MeshRelayAdapter {
   readonly nodeId: string;
   readonly appId: string;
 
-  /** Send plain text with real Feishu <at user_id="..."> to wake a peer bot. */
-  sendPlainTextRelay(chatId: string, textWithAtTag: string): Promise<void>;
+  /**
+   * Send a `text_relay` plan as Feishu plain text (`msg_type=text`):
+   * the adapter renders `plan.at` into a real
+   * `<at user_id="{at.openId}">{at.displayName}</at>` tag (interactive cards
+   * do not trigger peer @ callbacks), then appends `body` and `footer`.
+   * `plan.body` is tag-free and MUST be sent verbatim. The parameter is the
+   * narrowed `TextRelayPlan`, so a `card_report` cannot be passed here.
+   */
+  sendPlainTextRelay(chatId: string, plan: TextRelayPlan): Promise<void>;
 
-  /** Send a rich streaming or static interactive card to report conclusions to the owner. */
-  sendOwnerReportCard(chatId: string, markdownBody: string, footerNote: string): Promise<void>;
+  /**
+   * Send a `card_report` plan as a rich Card 2.0 to the human owner. The card
+   * MUST NOT contain an `<at>` tag; `body` and `footer` come from the plan.
+   * The parameter is the narrowed `CardReportPlan`, so a `text_relay` plan
+   * cannot be passed here.
+   */
+  sendOwnerReportCard(chatId: string, plan: CardReportPlan): Promise<void>;
 
-  /** Execute one reasoning turn; when forceReadOnly=true, all mutating tools MUST be blocked. */
-  runAgentTurn(params: {
-    chatId: string;
-    prompt: string;
-    forceReadOnly: boolean;
-  }): Promise<string>;
+  /**
+   * Send the `[PEER_STOP]` control frame. `plan` MUST be a `text_relay` plan
+   * whose body is exactly `[PEER_STOP]` (see `PeerStopPlan`); the adapter
+   * renders `<at user_id="{at.openId}">{at.displayName}</at>\n[PEER_STOP]` as
+   * one plain-text message. The receiver MUST intercept it at the inbound layer
+   * BEFORE any LLM call, set `RelayState.peerStopReceived`, and stay silent; it
+   * is never forwarded as a prompt.
+   */
+  sendPeerStop(chatId: string, plan: PeerStopPlan): Promise<void>;
+
+  /**
+   * Submit one peer-triggered turn. The adapter MUST route it to a read-only
+   * session (`params.forceReadOnly === true`) and MUST NOT auto-submit when
+   * `RelayState.autoRelayEnabled` is false.
+   */
+  submitPeerTurn(params: PeerTurnParams): Promise<{
+    turnId: string;
+    messageId: string;
+    /** Cancel this turn; equivalent to `cancelPeerTurn(turnId)`. */
+    cancel(): Promise<void>;
+  }>;
+
+  /** Cancel an in-flight peer turn. No further events for it may arrive. */
+  cancelPeerTurn(turnId: string): Promise<void>;
+
+  /**
+   * Register the handler for turn events and return an unsubscribe function.
+   * Events may arrive after `submitPeerTurn` resolved; `final` and `error` are
+   * terminal for a turnId. Calling the returned function stops delivery to this
+   * handler and MUST be idempotent.
+   */
+  onTurnEvent(handler: (event: TurnEvent) => void): () => void;
 }
