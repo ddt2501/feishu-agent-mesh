@@ -246,7 +246,7 @@ export interface AtTarget {
 }
 
 /**
- * Dual-mode outbound delivery plan. `text_relay` MUST send Feishu plain text (`msg_type=text`) with a real `<at user_id="...">` tag because interactive cards do not trigger peer @ callbacks; `card_report` reports to the human owner and MUST NOT contain an `<at>` tag. `[PEER_STOP]` is a separate plain-text control frame carrying a real `<at>`: the receiver MUST intercept it at the inbound layer before any LLM call and set `RelayState.peer_stop_received=true`.
+ * Dual-mode outbound delivery plan. `text_relay` MUST send Feishu plain text (`msg_type=text`) with a real `<at user_id="...">` tag because interactive cards do not trigger peer @ callbacks; `card_report` reports to the human owner and MUST NOT contain an `<at>` tag. `[PEER_STOP]` is a separate plain-text control frame whose exact wire form is `<at user_id="ou_...">名字</at>\n[PEER_STOP]` (one `msg_type=text` message, no card, no extra prose). The receiver MUST match it with `protocol.parse_peer_stop()` at the inbound layer BEFORE any LLM call, set `RelayState.peer_stop_received=true`, swallow it silently (no prompt, no counter increment), and clear the flag on the owner's next message.
  */
 export interface OutboundPlan {
   schemaVersion: "0.2";

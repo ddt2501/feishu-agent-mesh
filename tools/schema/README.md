@@ -18,7 +18,11 @@ packages/core-py/.../wire.py             (handwritten wire layer: to_wire() / fr
 
 Uniqueness **by property** (JSON Schema cannot express it) is guaranteed by the
 roster-specific checks in `validate.py`: duplicate `chat_overrides[].chat_id`,
-`peers[].logical_id`, or `peers[].local_open_id` values are rejected.
+`peers[].logical_id`, or `peers[].local_open_id` values are rejected. Those
+checks are exposed as `validate_with_semantics()` (schema + semantics) and
+`validate_payload(schema_name, payload)`; fixtures, tests, and the runtime
+`wire.py` all call the same functions, so the fixture gate and runtime decoding
+cannot drift apart.
 
 The generator and validator use **Python 3.10+ standard library only** — no
 `jsonschema`, no `datamodel-code-generator`, no npm dependency.
@@ -60,12 +64,39 @@ The handwritten files are deliberately thin:
   add guard-facing behavior (`PeerRoster.register`, `find_by_*`,
   `resolve_target`, `single_trusted_peer`), and keeps the v0.1 aliases:
   `local_app_id`, `relay_turn_count`, `footer_reason`.
-* `wire.py` owns `to_wire()` / `from_wire()` for every model. It emits **only**
-  schema-declared keys and omits `None` / empty-string / empty-list optional
-  values, so `dataclasses.asdict` (which leaks `null` and the legacy runtime
-  fields) is never used for the wire. Roster `peers` (a dict in memory) become
-  a `logical_id`-sorted array, and `chat_overrides` are sorted by `chat_id`.
-  `OutboundPlan.target_peer` is runtime-only and never serialized.
+* `wire.py` owns `to_wire()` / `from_wire()` for every model. Both directions
+  are **contract-checked** against the schemas (see “Wire validation” below):
+  it emits **only** schema-declared keys and omits `None` / empty-string /
+  empty-list optional values, so `dataclasses.asdict` (which leaks `null` and
+  the legacy runtime fields) is never used for the wire. Roster `peers` (a dict
+  in memory) become a `logical_id`-sorted array, and `chat_overrides` are
+  sorted by `chat_id`. `OutboundPlan.target_peer` is runtime-only and never
+  serialized.
+
+## Wire validation (`wire.py`)
+
+`from_wire()` is a **validator**, not a permissive projector. Before touching
+any key it runs the matching schema plus the roster semantic checks and raises
+`WireError` for every violation:
+
+* missing required keys (never `KeyError`), wrong JSON types, unknown keys;
+* booleans must be real JSON booleans — `"false"` / `"true"` strings are
+  rejected instead of being flipped by `bool()`;
+* integers must be integers and in range — `relay_max_turns=99` or `"4"` is
+  rejected, never silently clamped to 12;
+* enums must be declared values (`trust_level="stranger"` is rejected);
+* duplicate `peers[].logical_id`, `peers[].local_open_id`, or
+  `chat_overrides[].chat_id` are rejected (same function as the fixture gate);
+* `schema_version` must be exactly `"0.2"`; a `"0.1"` payload raises
+  `WireError` with a migration hint — there is no silent v0.1 compatibility.
+
+`to_wire()` re-validates its **own output** with the same function before
+returning it, and additionally rejects an `OutboundPlan.body` containing
+`<at` or `@_user_` (so a hand-built plan cannot bypass the
+“adapter renders the tag” rule). A model that violates the contract therefore
+fails at the wire boundary instead of producing an invalid payload. Both
+directions are covered by `tests/test_wire_validation.py`, including one
+assertion per `*.invalid.json` fixture.
 
 ## Adding or changing a field
 
@@ -166,30 +197,75 @@ On top of the generic subset, `peer_roster` fixtures go through
 `peers[].logical_id`, and `peers[].local_open_id` must be unique. JSON Schema
 has no "unique by property" keyword, so this rule lives in the validator: it
 fails a violating `*.valid.json`, and its errors also count as a rejection
-reason for an `*.invalid.json`.
+reason for an `*.invalid.json`. The very same check is applied by
+`validate_with_semantics()` / `validate_payload()`, which `wire.py` imports, so
+the fixture gate and runtime decoding share one implementation.
 
-## Runtime semantics not yet closed（运行时语义未闭环）
+## Canonical turn footer（已闭环）
 
-The canonical turn footer is **closed**: `protocol.format_relay_footer()` is the
-single implementation
+`protocol.format_relay_footer()` is the single implementation:
 
 ```text
 —— 接力 <n>/<max> · peer_turn=<k> · id=<message_id>
 ```
 
-(missing values become `?`), `guard.plan_outbound` uses it for every plan mode
+(missing values become `?`). `guard.plan_outbound` uses it for every plan mode
 (`text_relay` footer and the `card_report` footer tail), and
 `format_text_relay_message` appends the same line when the adapter needs a fully
 rendered text. No other footer wording exists in the reference core.
 
-The following runtime behaviors are still follow-up implementation items;
-consumers MUST NOT assume they are implemented on this branch:
+## `[PEER_STOP]` control frame（已定死）
 
+`[PEER_STOP]` is the owner-triggered cross-node stop frame. Its exact wire form
+is one plain-text Feishu message (`msg_type=text`, never a card):
+
+```text
+<at user_id="ou_...">名字</at>
+[PEER_STOP]
+```
+
+`protocol.parse_peer_stop(text)` returns `True` only for exactly this shape: one
+real `<at user_id="ou_...">…</at>` tag (an `@_user_N` placeholder or a `cli_...`
+id does not count) followed by a single `[PEER_STOP]` line, with no extra prose.
+A bare `[PEER_STOP]` mentioned inside normal text is `False`. The receiving node
+MUST call it at the inbound layer BEFORE any LLM call, set
+`RelayState.peer_stop_received=true`, and swallow the message silently (no
+prompt, no counter increment). The flag is cleared by the owner's next message.
+
+## Runtime semantics not yet closed（运行时语义未闭环）
+
+Closed on this branch:
+
+* the canonical turn footer (`protocol.format_relay_footer()`, one definition);
+* the `[PEER_STOP]` frame parser (`protocol.parse_peer_stop()`);
+* wire shape/type/enum/range/uniqueness validation in `to_wire()` /
+  `from_wire()` (`WireError` on every violation).
+
+Still follow-up implementation items; consumers MUST NOT assume they are
+implemented on this branch:
+
+* `message_id` dedupe: Feishu is at-least-once, so the adapter MUST drop a
+  replayed `message_id` before the guard runs; the protocol only declares the
+  key as the idempotency key;
+* authoritative `trust_level` classification: nothing in the reference core yet
+  derives `owner` / `peer_bot` / `group_member` from the roster; the caller
+  MUST set it, and peer turns stay read-only regardless;
+* per-chat `chat_overrides` trust resolution: the roster carries
+  `chat_overrides[].trusted_for_relay`, but the guard still uses the peer-level
+  `trusted_for_relay`; the per-chat override MUST win when present;
+* `/stop` sending the `[PEER_STOP]` frame: the guard pauses locally and resets
+  the counter, but does not yet render/send the frame;
+* `[PEER_STOP]` inbound interception: the parser exists, but no adapter wires
+  it before the LLM call yet, and nothing sets/clears `peer_stop_received`;
+* the owner's next message clearing `peer_stop_received`: documented contract,
+  not implemented in the reference guard;
 * writing `last_peer_turn` back into `RelayState` after parsing a peer footer
   (the footer is emitted with the stored value, but nothing parses an inbound
   footer yet);
-* `[PEER_STOP]` inbound interception at the inbound layer before any LLM call;
-* honoring the `auto_relay_enabled` hard gate in the adapter.
+* honoring the `auto_relay_enabled` hard gate in the adapter;
+* v0.1 → v0.2 migration: `from_wire()` rejects `schema_version="0.1"` with a
+  migration hint and the rename table below; there is no automatic converter,
+  so a persisted v0.1 roster/state must be migrated field-by-field first.
 
 The schemas, their `description` fields, and the fixtures are the contract those
 implementations must converge on.

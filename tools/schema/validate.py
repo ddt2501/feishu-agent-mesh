@@ -28,7 +28,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_DIR = REPO_ROOT / "protocol" / "schema"
@@ -344,6 +344,89 @@ def check_peer_roster_semantics(instance: Any) -> List[str]:
 
 
 # --------------------------------------------------------------------------- #
+# Reusable entry points (fixtures AND the runtime wire layer use these)
+# --------------------------------------------------------------------------- #
+
+_REGISTRIES: Dict[Path, SchemaRegistry] = {}
+
+
+def get_registry(schema_dir: Path = SCHEMA_DIR) -> SchemaRegistry:
+    """Load (once) and return the schema registry for ``schema_dir``."""
+    key = Path(schema_dir).resolve()
+    registry = _REGISTRIES.get(key)
+    if registry is None:
+        registry = SchemaRegistry(key)
+        _REGISTRIES[key] = registry
+    return registry
+
+
+def _error_parts(
+    instance: Any,
+    schema: Any,
+    registry: SchemaRegistry,
+    stem: str,
+    path: str = "$",
+) -> Tuple[List[str], List[str]]:
+    """Return ``(schema_errors, semantic_errors)`` for one payload."""
+    schema_errors = validate(instance, schema, registry, stem, path)
+    semantic_errors: List[str] = []
+    # Semantic checks only apply to the roster ROOT; nested `$ref` validation of
+    # PeerIdentity/ChatOverride must not run them again.
+    if stem == "peer_roster" and path == "$":
+        semantic_errors = check_peer_roster_semantics(instance)
+    return schema_errors, semantic_errors
+
+
+def validate_with_semantics(
+    instance: Any,
+    schema: Any,
+    registry: SchemaRegistry,
+    stem: str,
+    path: str = "$",
+) -> List[str]:
+    """Validate against the JSON Schema subset AND the semantic rules.
+
+    This is the function fixtures and the runtime wire layer must share:
+    calling plain :func:`validate` alone silently misses roster uniqueness
+    (JSON Schema cannot express "unique by property").
+    """
+    schema_errors, semantic_errors = _error_parts(
+        instance, schema, registry, stem, path
+    )
+    return schema_errors + semantic_errors
+
+
+def validate_payload(
+    schema_name: str,
+    payload: Any,
+    *,
+    definition: Optional[str] = None,
+    schema_dir: Path = SCHEMA_DIR,
+) -> List[str]:
+    """Validate one wire payload against ``<schema_name>.schema.json``.
+
+    ``definition`` may name a ``$defs`` entry (e.g. ``"$defs/AtTarget"`` or
+    ``"/$defs/AtTarget"``) when validating a standalone sub-object.
+
+    Returns human-readable errors (empty list == valid); raises
+    :class:`SchemaLoadError` when the schema itself cannot be loaded.
+    """
+    registry = get_registry(schema_dir)
+    schema = registry.schemas.get(schema_name)
+    if schema is None:
+        raise SchemaLoadError(
+            f"unknown schema {schema_name!r}; known: {sorted(registry.schemas)}"
+        )
+    if definition:
+        pointer = definition if definition.startswith("/") else "/" + definition
+        _, schema = registry.resolve_ref(
+            f"{schema_name}.schema.json#{pointer}", schema_name
+        )
+        return validate(payload, schema, registry, schema_name)
+    return validate_with_semantics(payload, schema, registry, schema_name)
+
+
+# --------------------------------------------------------------------------- #
 # Fixtures / schema hygiene
 # --------------------------------------------------------------------------- #
 
@@ -413,13 +496,9 @@ def run(
             print(f"FAIL {path.name}: invalid JSON fixture: {exc}", file=sys.stderr)
             failures += 1
             continue
-        schema_errors = validate(
+        errors = validate_with_semantics(
             instance, registry.schemas[stem], registry, stem, path="$"
         )
-        semantic_errors: List[str] = []
-        if stem == "peer_roster":
-            semantic_errors = check_peer_roster_semantics(instance)
-        errors = schema_errors + semantic_errors
         counts[expectation] += 1
         if expectation == "valid":
             if errors:
@@ -431,9 +510,15 @@ def run(
                 print(f"PASS {path.name} -> {stem}.schema.json")
         else:
             if errors:
+                semantic_errors = (
+                    check_peer_roster_semantics(instance)
+                    if stem == "peer_roster"
+                    else []
+                )
+                schema_error_count = len(errors) - len(semantic_errors)
                 reasons: List[str] = []
-                if schema_errors:
-                    reasons.append(f"{len(schema_errors)} schema error(s)")
+                if schema_error_count:
+                    reasons.append(f"{schema_error_count} schema error(s)")
                 if semantic_errors:
                     reasons.append(
                         f"{len(semantic_errors)} roster semantic error(s)"

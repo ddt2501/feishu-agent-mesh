@@ -17,7 +17,8 @@ working:
 Wire serialization lives in :mod:`feishu_agent_mesh.wire` and is exposed here as
 ``to_wire()`` / ``from_wire()`` on every model (see ``_WireMixin``). Those are
 the ONLY supported way to produce JSON: `dataclasses.asdict` leaks runtime-only
-fields and ``null`` values that the closed v0.2 schemas reject.
+fields and ``null`` values that the closed v0.2 schemas reject. Both directions
+validate against the schemas and raise :class:`WireError` on any violation.
 """
 
 from __future__ import annotations

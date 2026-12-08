@@ -52,11 +52,10 @@ def _schema(name: str) -> dict:
 
 
 def _validate(stem: str, instance: dict) -> list:
-    registry = VALIDATE.SchemaRegistry(SCHEMA_DIR)
-    errors = VALIDATE.validate(instance, registry.schemas[stem], registry, stem)
-    if stem == "peer_roster":
-        errors = errors + VALIDATE.check_peer_roster_semantics(instance)
-    return errors
+    registry = VALIDATE.get_registry(SCHEMA_DIR)
+    return VALIDATE.validate_with_semantics(
+        instance, registry.schemas[stem], registry, stem
+    )
 
 
 def _make_guard_env():

@@ -3,7 +3,7 @@
 本目录为 **DeepSeek Harness (`DSH` / `@michengai/dsh-im-connect`)** 侧提供与 `packages/core-py` 完全对齐的 TypeScript 类型契约，供 **大肥鱼** 审阅与扩展实现。
 
 ## 为什么这里只放契约与骨架？
-AGY 侧不替 DSH 侧拍脑袋编造 Cordis 内部 API。这里先给出协议层的强类型镜像（`types.ts`），与 `protocol/schema/*.schema.json` 及 `packages/core-py` 保持 1:1 字段一致，方便 DSH 侧直接接入并提出修订 PR。
+AGY 侧不替 DSH 侧拍脑袋编造 Cordis 内部 API。这里先给出协议层的强类型镜像（`types.ts`），其中的数据类型由 `protocol/schema/*.schema.json` 生成（见 `types.generated.ts`），与 `packages/core-py` 同源，方便 DSH 侧直接接入并提出修订 PR。
 
 ## 建议的最小落地步骤（待 DSH 侧评审）
 1. 核对 `types.ts` 中的 `PeerRoster`、`RelayState` 与 `ControlMarker` 字段；

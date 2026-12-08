@@ -21,6 +21,14 @@ _DONE_LINE_RE = re.compile(r"^\s*\[DONE\]\s*$", re.IGNORECASE)
 _NEEDS_OWNER_LINE_RE = re.compile(r"^\s*\[NEEDS_OWNER\]\s*$", re.IGNORECASE)
 _HANDOFF_LINE_RE = re.compile(r"^\s*\[HANDOFF:\s*([^\]]+?)\s*\]\s*$", re.IGNORECASE)
 
+# `[PEER_STOP]` control frame: exactly one real <at user_id="ou_..."> tag
+# followed by a single [PEER_STOP] line, sent as a plain-text message.
+_PEER_STOP_FRAME_RE = re.compile(
+    r'^\s*<at\b[^>]*\buser_id\s*=\s*"ou_[A-Za-z0-9_-]+"[^>]*>.*?</at>'
+    r"\s*\n\s*\[PEER_STOP\]\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
 
 def clean_mention_text(text: str, *, self_bot_name: str = "") -> str:
     """Strip Feishu mention placeholders (@_user_1), <at> tags, and optional @self_bot_name."""
@@ -88,6 +96,28 @@ def parse_control_markers(reply_text: str) -> Tuple[str, ControlMarker, Optional
 
     cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
     return cleaned, marker, handoff_target
+
+
+def parse_peer_stop(text: str) -> bool:
+    """Return True iff ``text`` is a well-formed ``[PEER_STOP]`` control frame.
+
+    The wire form is exactly one plain-text message::
+
+        <at user_id="ou_...">名字</at>
+        [PEER_STOP]
+
+    No card, no extra prose. The receiver MUST call this predicate at the
+    inbound layer BEFORE any LLM call, set ``RelayState.peer_stop_received`` to
+    true, and swallow the frame silently (no prompt, no counter increment).
+    The owner's next message clears the flag.
+
+    Strictness is deliberate: a bare ``[PEER_STOP]`` line, prose that merely
+    mentions the marker, an ``@_user_N`` placeholder, or a non-``ou_`` target
+    must NOT stop the relay.
+    """
+    if not isinstance(text, str):
+        return False
+    return bool(_PEER_STOP_FRAME_RE.match(text.strip()))
 
 
 def format_relay_footer(

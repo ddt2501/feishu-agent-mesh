@@ -36,18 +36,44 @@ export type {
 } from "./types.generated.js";
 
 /**
- * Narrowed `OutboundPlan` view handed to the mesh adapter.
+ * A `text_relay` plan: plain text with a real `<at>` target.
  *
  * Handwritten because the schema expresses the `at` ownership rule as an
  * `if`/`then`/`allOf` conditional that the generator cannot turn into a
  * discriminated type: a `text_relay` plan MUST carry `at`, a `card_report`
- * MUST NOT. The adapter renders the real
- * `<at user_id="{at.openId}">{at.displayName}</at>` from `at`; `body` never
- * contains the tag.
+ * MUST NOT. The adapter (never the caller) renders exactly one
+ * `<at user_id="{at.openId}">{at.displayName}</at>`; `body` is tag-free.
  */
-export type OutboundPlanForAdapter =
-  | (OutboundPlan & { deliveryMode: "text_relay"; at: AtTarget })
-  | (OutboundPlan & { deliveryMode: "card_report"; at?: undefined });
+export type TextRelayPlan = OutboundPlan & {
+  deliveryMode: "text_relay";
+  at: AtTarget;
+};
+
+/** A `card_report` plan: rich card for the human owner, never carries `at`. */
+export type CardReportPlan = OutboundPlan & {
+  deliveryMode: "card_report";
+  at?: undefined;
+};
+
+/**
+ * Narrowed `OutboundPlan` view handed to the mesh adapter.
+ *
+ * A `text_relay` plan MUST carry `at`; a `card_report` MUST NOT. The adapter
+ * renders the real `<at user_id="{at.openId}">{at.displayName}</at>` itself,
+ * so `body` never contains the tag.
+ */
+export type OutboundPlanForAdapter = TextRelayPlan | CardReportPlan;
+
+/**
+ * The exact plan shape for a `[PEER_STOP]` control frame.
+ *
+ * The frame is one plain-text Feishu message (`msg_type=text`), rendered by the
+ * adapter as `<at user_id="{at.openId}">{at.displayName}</at>\n[PEER_STOP]`.
+ * The receiver MUST intercept it at the inbound layer BEFORE any LLM call
+ * (`protocol.parse_peer_stop()`), set `RelayState.peerStopReceived`, and stay
+ * silent; it is never forwarded as a prompt nor counted as a turn.
+ */
+export type PeerStopPlan = TextRelayPlan & { body: "[PEER_STOP]" };
 
 /**
  * Guard verdict for an incoming group message.
@@ -113,49 +139,54 @@ export interface TurnError {
 /**
  * Event emitted by `MeshRelayAdapter.onTurnEvent` for a submitted peer turn.
  *
- * Handwritten: DSH turns are async event streams, not synchronous return
- * values, so this cannot be generated from a data schema.
+ * Discriminated union so consumers cannot read `error` without narrowing on
+ * `type === "error"` (and cannot read `text` on an error event).
  */
-export interface TurnEvent {
-  turnId: string;
-  type: "progress" | "final" | "error";
-  text?: string;
-  /** MUST be present when `type === "error"`; absent otherwise. */
-  error?: TurnError;
-}
+export type TurnEvent =
+  | { type: "progress"; turnId: string; text: string }
+  | { type: "final"; turnId: string; text: string }
+  | { type: "error"; turnId: string; error: TurnError };
 
 /**
  * Minimal adapter interface a Cordis / DSH IM plugin must implement to join
  * the mesh. Peer turns are asynchronous: submit returns immediately with ids
  * and progress/final/error arrive through the event callback.
+ *
+ * Outbound sends take a structured `OutboundPlanForAdapter`; the adapter owns
+ * the Feishu transport details (plain text vs card, real `<at>` rendering,
+ * `msg_type`). Callers never pass pre-rendered strings.
  */
 export interface MeshRelayAdapter {
   readonly nodeId: string;
   readonly appId: string;
 
   /**
-   * Send plain text with a real Feishu `<at user_id="...">` tag to wake a peer
-   * bot. Interactive cards do not trigger peer @ callbacks, so text is the
-   * only relay transport. The adapter builds `textWithAtTag` from
-   * `OutboundPlanForAdapter` (`at` + `body` + footer); the plan's `body` never
-   * contains the tag itself.
+   * Send a `text_relay` plan as Feishu plain text (`msg_type=text`):
+   * the adapter renders `plan.at` into a real
+   * `<at user_id="{at.openId}">{at.displayName}</at>` tag (interactive cards
+   * do not trigger peer @ callbacks), then appends `body` and `footer`.
+   * `plan.body` is tag-free and MUST be sent verbatim.
    */
-  sendPlainTextRelay(chatId: string, textWithAtTag: string): Promise<void>;
+  sendPlainTextRelay(chatId: string, plan: OutboundPlanForAdapter): Promise<void>;
 
   /**
-   * Send the plain-text `[PEER_STOP]` control frame carrying a real `<at>` to
-   * the peer. The receiver MUST intercept it at the inbound layer before any
-   * LLM call, set `RelayState.peerStopReceived`, and stay silent; it is never
-   * forwarded as a prompt.
+   * Send a `card_report` plan as a rich Card 2.0 to the human owner. The card
+   * MUST NOT contain an `<at>` tag; `body` and `footer` come from the plan.
    */
-  sendPeerStop(chatId: string, at: AtTarget): Promise<void>;
-
-  /** Send a rich interactive card to report conclusions to the human owner. */
   sendOwnerReportCard(
     chatId: string,
-    markdownBody: string,
-    footerNote: string,
+    plan: OutboundPlanForAdapter,
   ): Promise<void>;
+
+  /**
+   * Send the `[PEER_STOP]` control frame. `plan` MUST be a `text_relay` plan
+   * whose body is exactly `[PEER_STOP]` (see `PeerStopPlan`); the adapter
+   * renders `<at user_id="{at.openId}">{at.displayName}</at>\n[PEER_STOP]` as
+   * one plain-text message. The receiver MUST intercept it at the inbound layer
+   * BEFORE any LLM call, set `RelayState.peerStopReceived`, and stay silent; it
+   * is never forwarded as a prompt.
+   */
+  sendPeerStop(chatId: string, plan: OutboundPlanForAdapter): Promise<void>;
 
   /**
    * Submit one peer-triggered turn. The adapter MUST route it to a read-only
@@ -173,8 +204,10 @@ export interface MeshRelayAdapter {
   cancelPeerTurn(turnId: string): Promise<void>;
 
   /**
-   * Register the single handler for turn events. Events may arrive after
-   * `submitPeerTurn` resolved; `final` and `error` are terminal for a turnId.
+   * Register the handler for turn events and return an unsubscribe function.
+   * Events may arrive after `submitPeerTurn` resolved; `final` and `error` are
+   * terminal for a turnId. Calling the returned function stops delivery to this
+   * handler and MUST be idempotent.
    */
-  onTurnEvent(handler: (event: TurnEvent) => void): void;
+  onTurnEvent(handler: (event: TurnEvent) => void): () => void;
 }

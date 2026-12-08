@@ -27,6 +27,7 @@ from .protocol import (
     format_relay_footer,
     format_text_relay_message,
     parse_control_markers,
+    parse_peer_stop,
 )
 from .wire import (
     WireError,
@@ -62,5 +63,6 @@ __all__ = [
     "load_project_env",
     "parse_control_markers",
     "parse_dotenv_lines",
+    "parse_peer_stop",
     "to_wire",
 ]
