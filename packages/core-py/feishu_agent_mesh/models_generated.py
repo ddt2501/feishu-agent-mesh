@@ -185,7 +185,7 @@ class OutboundPlan:
     schema_version: str
     # text_relay = plain-text message with a real `<at>` to wake a peer bot; card_report = rich Card 2.0 to the human owner with NO `<at>`.
     delivery_mode: DeliveryMode
-    # Message body. For text_relay the final Feishu text MUST contain exactly one real `<at user_id="{at.open_id}">{at.display_name}</at>`; an adapter MAY prepend it from `at` when the body does not already start with that tag. For card_report the body MUST NOT contain `<at>` or `@_user_N` placeholders.
+    # Message body WITHOUT any `<at>` tag. The plan carries the relay target in `at` and the adapter (not the caller) renders exactly one real `<at user_id="{at.open_id}">{at.display_name}</at>` when sending. `body` MUST NOT contain `<at>` or `@_user_N` placeholders in either mode; the reference core strips mention residue before building the plan.
     body: str
     # Protocol control marker parsed from the LAST standalone line of the model reply (whole line, case-insensitive, stripped before sending). `handoff` moves the baton to the named target; `done`/`needs_owner` end the relay and report to the owner.
     marker: ControlMarker

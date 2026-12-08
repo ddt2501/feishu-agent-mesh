@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feishu-agent-mesh"
-version = "0.1.0-alpha.1"
+version = "0.2.0.dev0"
 description = "Thin-channel Feishu multi-agent collaboration protocol & reference core for Antigravity (AGY) and DeepSeek Harness (DSH)."
 readme = "README.md"
 license = { text = "MIT" }

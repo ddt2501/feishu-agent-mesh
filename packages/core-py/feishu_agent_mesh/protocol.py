@@ -1,4 +1,9 @@
-"""Protocol helpers: control marker parsing, text relay formatting, and Card AST extraction."""
+"""Protocol helpers: control marker parsing, canonical relay footer, Card AST extraction.
+
+The canonical turn footer has exactly ONE implementation in this repository:
+:func:`format_relay_footer`. `guard.py` (the reference core) and any adapter MUST
+use it instead of hand-writing turn numbers, so the wire footer cannot drift.
+"""
 
 from __future__ import annotations
 
@@ -85,14 +90,51 @@ def parse_control_markers(reply_text: str) -> Tuple[str, ControlMarker, Optional
     return cleaned, marker, handoff_target
 
 
+def format_relay_footer(
+    turn_index: Optional[int],
+    max_turns: Optional[int],
+    peer_turn: Optional[int] = None,
+    message_id: Optional[str] = None,
+) -> str:
+    """Render the ONE canonical relay footer shared by every mesh node.
+
+    Format (missing values become ``?``)::
+
+        —— 接力 <n>/<max> · peer_turn=<k> · id=<message_id>
+
+    ``turn_index`` is this node's local turn count for the message being sent
+    (``RelayState.local_turn_count``); ``peer_turn`` is the peer turn observed in
+    the sender's footer (``RelayState.last_peer_turn``) when known. The receiver
+    reconciles ``local_turn_count`` from this line, so it must not be reworded.
+    """
+
+    def _part(value: Optional[int]) -> str:
+        return "?" if value is None else str(int(value))
+
+    return (
+        f"—— 接力 {_part(turn_index)}/{_part(max_turns)}"
+        f" · peer_turn={_part(peer_turn)}"
+        f" · id={message_id or '?'}"
+    )
+
+
 def format_text_relay_message(
     target_peer: PeerIdentity,
     body: str,
     *,
     turn_index: Optional[int] = None,
     max_turns: Optional[int] = None,
+    peer_turn: Optional[int] = None,
+    message_id: Optional[str] = None,
+    footer: Optional[str] = None,
 ) -> str:
-    """Format a plain-text Feishu message with a real <at user_id=...> tag to trigger a peer bot."""
+    """Render a plain-text Feishu message with a real ``<at user_id=...>`` tag.
+
+    This is an ADAPTER-side tool: ``OutboundPlan.body`` never contains an
+    ``<at>`` tag (the plan carries ``at`` and the adapter renders it). The guard
+    no longer calls this to build ``body``. When ``footer`` is omitted and both
+    turn numbers are given, the canonical :func:`format_relay_footer` is used.
+    """
     safe_name = (
         (target_peer.display_name or target_peer.logical_id)
         .replace("<", "")
@@ -101,10 +143,15 @@ def format_text_relay_message(
     )
     body_clean = (body or "").strip() or "(空回复)"
     prefix = f'<at user_id="{target_peer.local_open_id}">{safe_name}</at>\n'
-    footer = ""
-    if turn_index is not None and max_turns is not None:
-        footer = f"\n\n—— 群聊技术接力 {turn_index}/{max_turns} · 发 /stop 随时叫停"
-    return f"{prefix}{body_clean}{footer}"
+    if footer is None and turn_index is not None and max_turns is not None:
+        footer = format_relay_footer(
+            turn_index,
+            max_turns,
+            peer_turn=peer_turn,
+            message_id=message_id,
+        )
+    suffix = f"\n\n{footer}" if footer else ""
+    return f"{prefix}{body_clean}{suffix}"
 
 
 def extract_card_ast_text(raw_content: str) -> str:

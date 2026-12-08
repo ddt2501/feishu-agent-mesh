@@ -156,7 +156,8 @@ class TestFeishuAgentMesh(unittest.TestCase):
         self.assertEqual(d_p1.turn_index, 1)
         self.assertFalse(d_p1.is_final_turn)
 
-        # Outbound plan for turn 1/2 -> plain text with real <at> tag
+        # Outbound plan for turn 1/2 -> text_relay carries the structured `at`
+        # target; the body MUST NOT embed the <at> tag (the adapter renders it).
         out1 = guard.plan_outbound(
             "同意第一点，补充第二点。",
             state,
@@ -165,8 +166,12 @@ class TestFeishuAgentMesh(unittest.TestCase):
             turn_index=d_p1.turn_index,
         )
         self.assertEqual(out1.delivery_mode, "text_relay")
-        self.assertIn('<at user_id="ou_dsh_seen_by_agy">大肥鱼</at>', out1.body)
-        self.assertIn("1/2", out1.body)
+        self.assertNotIn("<at", out1.body)
+        self.assertIsNotNone(out1.at)
+        self.assertEqual(out1.at.open_id, "ou_dsh_seen_by_agy")
+        self.assertEqual(out1.at.display_name, "大肥鱼")
+        self.assertTrue(out1.footer.startswith("—— 接力 1/2"))
+        self.assertIn("1/2", out1.footer)
 
         # 5. Peer turn 2/2 via cli_ app_id fallback -> hits circuit breaker cap (is_final_turn=True)
         d_p2 = guard.evaluate_inbound(
@@ -228,7 +233,9 @@ class TestFeishuAgentMesh(unittest.TestCase):
             turn_index=1,
         )
         self.assertEqual(plan.delivery_mode, "text_relay")
-        self.assertIn('<at user_id="ou_reviewer_local">审校官</at>', plan.body)
+        self.assertNotIn("<at", plan.body)
+        self.assertEqual(plan.at.open_id, "ou_reviewer_local")
+        self.assertEqual(plan.at.display_name, "审校官")
 
         # Unknown target safely degrades to card_report to owner
         plan_bad = guard.plan_outbound(

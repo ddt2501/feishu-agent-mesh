@@ -24,8 +24,14 @@ from .models import (
 from .protocol import (
     clean_mention_text,
     extract_card_ast_text,
+    format_relay_footer,
     format_text_relay_message,
     parse_control_markers,
+)
+from .wire import (
+    WireError,
+    from_wire,
+    to_wire,
 )
 
 __all__ = [
@@ -47,10 +53,14 @@ __all__ = [
     "RelayState",
     "SenderType",
     "TrustLevel",
+    "WireError",
     "clean_mention_text",
     "extract_card_ast_text",
+    "format_relay_footer",
     "format_text_relay_message",
+    "from_wire",
     "load_project_env",
     "parse_control_markers",
     "parse_dotenv_lines",
+    "to_wire",
 ]

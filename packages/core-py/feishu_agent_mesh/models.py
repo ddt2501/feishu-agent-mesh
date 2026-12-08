@@ -13,12 +13,17 @@ working:
 * ``OutboundPlan.footer_reason`` -> ``footer``
 * ``PeerRoster.peers`` stays a ``dict[logical_id, PeerIdentity]`` for O(1)
   lookups by the guard, even though the wire schema uses an array.
+
+Wire serialization lives in :mod:`feishu_agent_mesh.wire` and is exposed here as
+``to_wire()`` / ``from_wire()`` on every model (see ``_WireMixin``). Those are
+the ONLY supported way to produce JSON: `dataclasses.asdict` leaks runtime-only
+fields and ``null`` values that the closed v0.2 schemas reject.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
 from . import models_generated as _generated
 from .models_generated import (
@@ -69,8 +74,28 @@ def _coerce_enum(enum_type: Any, value: Any) -> Any:
         return value
 
 
+class _WireMixin:
+    """Json wire projection shared by every protocol model.
+
+    The implementation lives in :mod:`feishu_agent_mesh.wire` (imported lazily
+    to avoid a module cycle) and emits ONLY schema-declared keys, omitting
+    ``None`` / empty-string / empty-list optional values.
+    """
+
+    def to_wire(self) -> Dict[str, Any]:
+        from .wire import to_wire
+
+        return to_wire(self)
+
+    @classmethod
+    def from_wire(cls, payload: Mapping[str, Any]) -> Any:
+        from .wire import from_wire
+
+        return from_wire(cls, payload)
+
+
 @dataclass(init=False)
-class PeerIdentity(_generated.PeerIdentity):
+class PeerIdentity(_WireMixin, _generated.PeerIdentity):
     """A single peer agent as seen from THIS node's Feishu app_id scope."""
 
     def __init__(
@@ -119,7 +144,7 @@ class PeerIdentity(_generated.PeerIdentity):
 
 
 @dataclass(init=False)
-class PeerRoster(_generated.PeerRoster):
+class PeerRoster(_WireMixin, _generated.PeerRoster):
     """App-scoped peer directory with per-chat overrides and O(1) peer lookup."""
 
     peers: Dict[str, PeerIdentity] = field(default_factory=dict)
@@ -223,7 +248,7 @@ class RelayPolicy:
 
 
 @dataclass(init=False)
-class RelayState(_generated.RelayState):
+class RelayState(_WireMixin, _generated.RelayState):
     """Mutable per-group relay state and circuit breaker counters."""
 
     def __init__(
@@ -273,7 +298,7 @@ class RelayState(_generated.RelayState):
 
 
 @dataclass(init=False)
-class InboundMessage(_generated.InboundGroupMessage):
+class InboundMessage(_WireMixin, _generated.InboundGroupMessage):
     """Normalized Feishu group message event consumed by MeshRelayGuard."""
 
     def __init__(
@@ -338,7 +363,7 @@ class InboundDecision:
 
 
 @dataclass(init=False)
-class OutboundPlan(_generated.OutboundPlan):
+class OutboundPlan(_WireMixin, _generated.OutboundPlan):
     """Dual-mode delivery plan produced after an agent turn finishes."""
 
     target_peer: Optional[PeerIdentity] = None

@@ -17,13 +17,21 @@ TOOLS_DIR = REPO_ROOT / "tools" / "schema"
 sys.path.insert(0, str(REPO_ROOT / "packages" / "core-py"))
 
 from feishu_agent_mesh import (  # noqa: E402
+    AtTarget,
+    ChatOverride,
     ControlMarker,
     DeliveryMode,
     InboundMessage,
+    MeshRelayGuard,
+    OutboundPlan,
     PeerIdentity,
     PeerRoster,
+    RelayPolicy,
     RelayState,
     TrustLevel,
+    format_relay_footer,
+    format_text_relay_message,
+    from_wire,
 )
 
 
@@ -41,6 +49,39 @@ VALIDATE = _load_tool("validate")
 
 def _schema(name: str) -> dict:
     return json.loads((SCHEMA_DIR / f"{name}.schema.json").read_text(encoding="utf-8"))
+
+
+def _validate(stem: str, instance: dict) -> list:
+    registry = VALIDATE.SchemaRegistry(SCHEMA_DIR)
+    errors = VALIDATE.validate(instance, registry.schemas[stem], registry, stem)
+    if stem == "peer_roster":
+        errors = errors + VALIDATE.check_peer_roster_semantics(instance)
+    return errors
+
+
+def _make_guard_env():
+    """Reference guard + a single bound peer, as the adapter would wire it."""
+    policy = RelayPolicy(
+        self_logical_id="agy-kiminai",
+        self_display_name="基米奈",
+        self_app_id="cli_agy_node",
+        self_open_id="ou_agy_self",
+        owner_open_ids=("ou_owner_agy_scope",),
+        default_max_turns=4,
+    )
+    roster = PeerRoster(self_app_id="cli_agy_node", chat_id="oc_group_demo")
+    peer = PeerIdentity(
+        logical_id="dsh-dafeiyu",
+        display_name="大肥鱼",
+        local_open_id="ou_dsh_seen_by_agy",
+        runtime="deepseek-harness",
+        aliases=["DSH", "DeepSeek"],
+        peer_app_id="cli_dsh_node",
+    )
+    roster.register(peer)
+    state = RelayState(chat_id="oc_group_demo", relay_max_turns=4)
+    state.owner_activated = True
+    return MeshRelayGuard(policy), state, roster, peer
 
 
 class TestSchemaSingleSource(unittest.TestCase):
@@ -279,6 +320,235 @@ class TestSchemaSingleSource(unittest.TestCase):
             VALIDATE.validate(card_with_at, schema, registry, "outbound_plan")
         )
 
+    def test_guard_plans_pass_the_outbound_schema(self) -> None:
+        """Both guard plan modes must serialize to schema-valid wire payloads."""
+        guard, state, roster, peer = _make_guard_env()
+
+        relay_plan = guard.plan_outbound(
+            # A stale mention in the model reply must never reach `body`.
+            '收到。<at user_id="ou_stale">旧残留</at> 请补充 Q2。',
+            state,
+            roster,
+            incoming_peer=peer,
+            turn_index=1,
+            message_id="om_turn_1",
+        )
+        self.assertEqual(relay_plan.delivery_mode, DeliveryMode.TEXT_RELAY)
+        self.assertIsNotNone(relay_plan.at)
+        self.assertNotIn("<at", relay_plan.body)
+        self.assertNotIn("@_user_", relay_plan.body)
+        relay_wire = relay_plan.to_wire()
+        self.assertNotIn("target_peer", relay_wire)
+        self.assertEqual(
+            relay_wire["at"],
+            {"open_id": "ou_dsh_seen_by_agy", "display_name": "大肥鱼"},
+        )
+        self.assertEqual(_validate("outbound_plan", relay_wire), [])
+
+        card_plan = guard.plan_outbound(
+            "方案已收敛。\n[DONE]",
+            state,
+            roster,
+            incoming_peer=peer,
+            turn_index=2,
+            message_id="om_turn_2",
+        )
+        self.assertEqual(card_plan.delivery_mode, DeliveryMode.CARD_REPORT)
+        self.assertIsNone(card_plan.at)
+        card_wire = card_plan.to_wire()
+        self.assertNotIn("at", card_wire)
+        self.assertNotIn("<at", card_wire["body"])
+        self.assertTrue(card_wire["footer"].startswith("双方已收敛"))
+        self.assertIn("—— 接力 2/4 · peer_turn=? · id=om_turn_2", card_wire["footer"])
+        self.assertEqual(_validate("outbound_plan", card_wire), [])
+
+    def test_runtime_models_serialize_to_schema_valid_wire(self) -> None:
+        _, _, roster, peer = _make_guard_env()
+        # A second peer registered after the first proves the wire array is
+        # sorted by logical_id instead of dict/insertion order.
+        roster.register(
+            PeerIdentity(
+                logical_id="agy-kiminai",
+                display_name="基米奈",
+                local_open_id="ou_agy_from_dsh",
+            )
+        )
+        roster.chat_overrides.extend(
+            [
+                ChatOverride(chat_id="oc_b", default_peer_logical_id="dsh-dafeiyu"),
+                ChatOverride(chat_id="oc_a", trusted_for_relay=False),
+            ]
+        )
+        roster_wire = roster.to_wire()
+        self.assertIsInstance(roster_wire["peers"], list)
+        self.assertEqual(
+            [item["logical_id"] for item in roster_wire["peers"]],
+            ["agy-kiminai", "dsh-dafeiyu"],
+        )
+        self.assertEqual(
+            [item["chat_id"] for item in roster_wire["chat_overrides"]],
+            ["oc_a", "oc_b"],
+        )
+        # An empty peer_app_id is omitted (it would violate ^cli_).
+        self.assertNotIn("peer_app_id", roster_wire["peers"][0])
+        self.assertEqual(roster_wire["peers"][1]["peer_app_id"], "cli_dsh_node")
+        self.assertEqual(_validate("peer_roster", roster_wire), [])
+
+        inbound = InboundMessage(
+            "oc_group_demo",
+            "om_inbound_1",
+            "ou_dsh_seen_by_agy",
+            "app",
+            "我建议方案 A",
+            True,
+            content_type="text",
+            mentions=[{"open_id": "ou_agy_self", "is_bot": True}],
+            mentioned_peers=["agy-kiminai"],
+            trust_level="peer_bot",
+            root_id=None,
+        )
+        inbound_wire = inbound.to_wire()
+        # Optional None values are omitted instead of serialized as null.
+        self.assertNotIn("root_id", inbound_wire)
+        self.assertNotIn("name", inbound_wire["mentions"][0])
+        self.assertEqual(_validate("inbound_group_message", inbound_wire), [])
+
+        state = RelayState(
+            chat_id="oc_group_demo",
+            relay_max_turns=4,
+            last_peer_turn=2,
+            peer_stop_received=True,
+        )
+        state.local_turn_count = 2
+        state.last_speaker_logical_id = "dsh-dafeiyu"
+        relay_wire = state.to_wire()
+        self.assertEqual(relay_wire["local_turn_count"], 2)
+        self.assertEqual(relay_wire["last_peer_turn"], 2)
+        self.assertTrue(relay_wire["peer_stop_received"])
+        self.assertEqual(_validate("relay_state", relay_wire), [])
+
+        default_state_wire = RelayState(chat_id="oc_group_demo").to_wire()
+        self.assertNotIn("last_peer_turn", default_state_wire)
+        self.assertEqual(_validate("relay_state", default_state_wire), [])
+
+        self.assertEqual(peer.local_app_id, "cli_dsh_node")
+
+    def test_wire_round_trip_is_stable(self) -> None:
+        guard, state, roster, peer = _make_guard_env()
+        state.last_peer_turn = 2
+        models = [
+            peer,
+            roster,
+            state,
+            InboundMessage(
+                "oc_group_demo",
+                "om_inbound_2",
+                "ou_owner_agy_scope",
+                "user",
+                "请两位对齐",
+                True,
+                mentions=[{"open_id": "ou_dsh_seen_by_agy", "name": "大肥鱼", "is_bot": True}],
+                trust_level="owner",
+            ),
+            guard.plan_outbound(
+                "请补充 Q2。",
+                state,
+                roster,
+                incoming_peer=peer,
+                turn_index=1,
+                message_id="om_round_trip",
+            ),
+            guard.plan_outbound(
+                "收敛了。\n[DONE]",
+                state,
+                roster,
+                incoming_peer=peer,
+                turn_index=2,
+            ),
+        ]
+        for model in models:
+            first = model.to_wire()
+            rebuild = type(model).from_wire(first)
+            self.assertEqual(rebuild.to_wire(), first, type(model).__name__)
+            self.assertEqual(from_wire(type(model), first).to_wire(), first)
+
+    def test_canonical_footer_has_exactly_one_definition(self) -> None:
+        self.assertEqual(
+            format_relay_footer(2, 4, peer_turn=2, message_id="om_peer_reply_001"),
+            "—— 接力 2/4 · peer_turn=2 · id=om_peer_reply_001",
+        )
+        self.assertEqual(
+            format_relay_footer(1, 4),
+            "—— 接力 1/4 · peer_turn=? · id=?",
+        )
+        self.assertEqual(
+            format_relay_footer(None, None),
+            "—— 接力 ?/? · peer_turn=? · id=?",
+        )
+
+        # The schemas document this exact template, and both language bindings
+        # carry it from the schema descriptions.
+        schema_text = json.dumps(
+            _schema("outbound_plan"), ensure_ascii=False
+        ) + json.dumps(_schema("relay_state"), ensure_ascii=False)
+        self.assertIn(
+            "—— 接力 <local_turn_count>/<relay_max_turns>"
+            " · peer_turn=<last_peer_turn or ?> · id=<message_id>",
+            schema_text,
+        )
+
+        # No legacy footer wording may survive in the reference core.
+        core_dir = REPO_ROOT / "packages" / "core-py" / "feishu_agent_mesh"
+        for path in sorted(core_dir.glob("*.py")):
+            source = path.read_text(encoding="utf-8")
+            self.assertNotIn("群聊技术接力", source, path.name)
+            self.assertNotIn("继续接力", source, path.name)
+
+        guard, state, roster, peer = _make_guard_env()
+        state.last_peer_turn = 2
+        relay_plan = guard.plan_outbound(
+            "请补充 Q2。",
+            state,
+            roster,
+            incoming_peer=peer,
+            turn_index=1,
+            message_id="om_footer",
+        )
+        self.assertEqual(
+            relay_plan.footer,
+            format_relay_footer(1, 4, peer_turn=2, message_id="om_footer"),
+        )
+
+        card_plan = guard.plan_outbound(
+            "收敛了。\n[DONE]",
+            state,
+            roster,
+            incoming_peer=peer,
+            turn_index=1,
+            message_id="om_footer",
+        )
+        self.assertEqual(
+            card_plan.footer,
+            "双方已收敛，等待主人确认\n\n"
+            + format_relay_footer(1, 4, peer_turn=2, message_id="om_footer"),
+        )
+
+        # The adapter helper renders <at> + body + the same canonical footer.
+        rendered = format_text_relay_message(
+            peer,
+            "hello",
+            turn_index=1,
+            max_turns=4,
+            peer_turn=2,
+            message_id="om_footer",
+        )
+        self.assertTrue(
+            rendered.startswith('<at user_id="ou_dsh_seen_by_agy">大肥鱼</at>\n')
+        )
+        self.assertTrue(
+            rendered.endswith("—— 接力 1/4 · peer_turn=2 · id=om_footer")
+        )
+
     def test_types_ts_is_a_thin_handwritten_adapter_layer(self) -> None:
         ts = (REPO_ROOT / "packages/dsh-adapter-spec/types.ts").read_text(
             encoding="utf-8"
@@ -289,6 +559,9 @@ class TestSchemaSingleSource(unittest.TestCase):
         self.assertIn("PeerTurnParams", ts)
         self.assertIn("TurnEvent", ts)
         self.assertNotIn("runAgentTurn", ts)
+        self.assertIn("OutboundPlanForAdapter", ts)
+        self.assertIn("sendPeerStop", ts)
+        self.assertIn("cancelPeerTurn", ts)
 
 
 class RelayPlanFactory:
@@ -296,11 +569,10 @@ class RelayPlanFactory:
 
     @staticmethod
     def make_text(peer: PeerIdentity):
-        from feishu_agent_mesh import AtTarget, OutboundPlan
-
         return OutboundPlan(
             delivery_mode="text_relay",
-            body='<at user_id="ou_dsh_local">大肥鱼</at>\nhello',
+            # body carries NO <at> tag: the adapter renders it from `at`.
+            body="hello",
             target_peer=peer,
             marker=ControlMarker.HANDOFF,
             footer="—— 接力 1/4 · peer_turn=? · id=om_1",

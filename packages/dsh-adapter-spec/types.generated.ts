@@ -255,7 +255,7 @@ export interface OutboundPlan {
    */
   deliveryMode: DeliveryMode;
   /**
-   * Message body. For text_relay the final Feishu text MUST contain exactly one real `<at user_id="{at.open_id}">{at.display_name}</at>`; an adapter MAY prepend it from `at` when the body does not already start with that tag. For card_report the body MUST NOT contain `<at>` or `@_user_N` placeholders.
+   * Message body WITHOUT any `<at>` tag. The plan carries the relay target in `at` and the adapter (not the caller) renders exactly one real `<at user_id="{at.open_id}">{at.display_name}</at>` when sending. `body` MUST NOT contain `<at>` or `@_user_N` placeholders in either mode; the reference core strips mention residue before building the plan.
    */
   body: string;
   /**
