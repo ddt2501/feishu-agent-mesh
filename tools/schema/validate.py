@@ -6,6 +6,11 @@ against `protocol/schema/<schema_stem>.schema.json`. `*.invalid.json` fixtures
 MUST fail validation; `*.valid.json` fixtures MUST pass. This is the counter-
 example guard for the single-source schema contract.
 
+JSON Schema cannot express "unique by property" over an array of objects, so
+`peer_roster` fixtures additionally go through roster-specific semantic checks:
+`chat_overrides[].chat_id`, `peers[].logical_id`, and `peers[].local_open_id`
+MUST be unique. A fixture is rejected if either the schema or these checks fail.
+
 Supported keywords (deliberately a small, auditable subset):
     type, enum, const, required, properties, additionalProperties, items,
     minLength, maxLength, pattern, minimum, maximum, minItems, maxItems,
@@ -288,6 +293,57 @@ def validate(
 
 
 # --------------------------------------------------------------------------- #
+# Roster semantic checks (uniqueness that JSON Schema cannot express)
+# --------------------------------------------------------------------------- #
+
+
+def _duplicate_property_errors(
+    items: Sequence[Any], property_name: str, array_name: str
+) -> List[str]:
+    """Report duplicate values of one string property within an array."""
+    errors: List[str] = []
+    seen: Dict[str, int] = {}
+    for index, item in enumerate(items):
+        if not isinstance(item, Mapping):
+            continue  # type errors are reported by the schema itself
+        value = item.get(property_name)
+        if not isinstance(value, str):
+            continue  # non-string values are schema errors, not uniqueness ones
+        if value in seen:
+            errors.append(
+                f"$.{array_name}[{index}].{property_name}: duplicate {value!r} "
+                f"(must be unique; first seen at {array_name}[{seen[value]}])"
+            )
+        else:
+            seen[value] = index
+    return errors
+
+
+def check_peer_roster_semantics(instance: Any) -> List[str]:
+    """Return roster uniqueness errors that a JSON Schema cannot enforce.
+
+    * `peers[].logical_id` is the cross-node logical key: unique per roster.
+    * `peers[].local_open_id` is seen from one `self_app_id`, so it is unique
+      per roster too (the same human/bot has different open_ids in other apps).
+    * `chat_overrides[].chat_id` is the per-chat override key: at most one
+      entry per chat.
+    """
+    if not isinstance(instance, Mapping):
+        return []  # root type errors are reported by the schema itself
+    errors: List[str] = []
+    peers = instance.get("peers")
+    if isinstance(peers, list):
+        errors.extend(_duplicate_property_errors(peers, "logical_id", "peers"))
+        errors.extend(_duplicate_property_errors(peers, "local_open_id", "peers"))
+    overrides = instance.get("chat_overrides")
+    if isinstance(overrides, list):
+        errors.extend(
+            _duplicate_property_errors(overrides, "chat_id", "chat_overrides")
+        )
+    return errors
+
+
+# --------------------------------------------------------------------------- #
 # Fixtures / schema hygiene
 # --------------------------------------------------------------------------- #
 
@@ -357,9 +413,13 @@ def run(
             print(f"FAIL {path.name}: invalid JSON fixture: {exc}", file=sys.stderr)
             failures += 1
             continue
-        errors = validate(
+        schema_errors = validate(
             instance, registry.schemas[stem], registry, stem, path="$"
         )
+        semantic_errors: List[str] = []
+        if stem == "peer_roster":
+            semantic_errors = check_peer_roster_semantics(instance)
+        errors = schema_errors + semantic_errors
         counts[expectation] += 1
         if expectation == "valid":
             if errors:
@@ -371,14 +431,23 @@ def run(
                 print(f"PASS {path.name} -> {stem}.schema.json")
         else:
             if errors:
+                reasons: List[str] = []
+                if schema_errors:
+                    reasons.append(f"{len(schema_errors)} schema error(s)")
+                if semantic_errors:
+                    reasons.append(
+                        f"{len(semantic_errors)} roster semantic error(s)"
+                    )
                 print(
-                    f"PASS {path.name} rejected by {stem}.schema.json "
-                    f"({len(errors)} error(s))"
+                    f"PASS {path.name} rejected by {stem} contract "
+                    f"({', '.join(reasons)})"
                 )
+                for error in semantic_errors:
+                    print(f"  - {error}")
             else:
                 failures += 1
                 print(
-                    f"FAIL {path.name}: expected rejection by {stem}.schema.json "
+                    f"FAIL {path.name}: expected rejection by {stem} contract "
                     f"but it validated",
                     file=sys.stderr,
                 )

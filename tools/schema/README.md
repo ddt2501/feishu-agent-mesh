@@ -15,6 +15,10 @@ packages/dsh-adapter-spec/types.ts       (handwritten thin layer: re-export + ad
 packages/core-py/.../models.py           (handwritten thin layer: re-export + legacy aliases + behavior)
 ```
 
+Uniqueness **by property** (JSON Schema cannot express it) is guaranteed by the
+roster-specific checks in `validate.py`: duplicate `chat_overrides[].chat_id`,
+`peers[].logical_id`, or `peers[].local_open_id` values are rejected.
+
 The generator and validator use **Python 3.10+ standard library only** — no
 `jsonschema`, no `datamodel-code-generator`, no npm dependency.
 
@@ -27,7 +31,7 @@ python tools/schema/build.py
 # CI gate: fail (exit 1) when generated artifacts are stale
 python tools/schema/build.py --check
 
-# Validate every fixture against its schema (4 valid + 1 invalid counter-example)
+# Validate every fixture against its schema (4 valid + 4 invalid counter-examples)
 python tools/schema/validate.py
 
 # Full test suite (includes drift + fixture tests)
@@ -120,12 +124,20 @@ protocol/fixtures/<schema_stem>.<valid|invalid>.json
 ```
 
 * `relay_state.valid.json` must validate against `relay_state.schema.json`.
-* `relay_state.invalid.json` must be **rejected** (counter-example guard).
+* `relay_state.invalid.json` must be **rejected** (counter-example guard). It
+  keeps the v0.1 `relay_turn_count` field and an out-of-range
+  `relay_max_turns`, so a silent schema rollback or a missing
+  `additionalProperties: false` is caught.
+* `inbound_group_message.invalid.json` uses `trust_level: "stranger"`, an enum
+  value the tri-state contract forbids.
+* `outbound_plan.invalid.json` declares `text_relay` without `at`, exercising
+  the conditional `at` requirement.
+* `peer_roster.invalid.json` is schema-valid on purpose: it duplicates
+  `peers[].logical_id`, `peers[].local_open_id`, and
+  `chat_overrides[].chat_id`, so only the roster semantic checks can reject it.
+* `*.invalid.json` is expected to fail as a whole: either schema validation or
+  the roster semantic check may reject it.
 * A fixture whose schema stem does not exist is an error.
-
-The current counter-example deliberately keeps the v0.1 field
-`relay_turn_count` and an out-of-range `relay_max_turns`, so a silent schema
-rollback or a missing `additionalProperties: false` is caught.
 
 ## Validator keyword subset
 
@@ -140,6 +152,30 @@ fields declared).
 It is intentionally **not** a general JSON Schema implementation. If a new
 keyword is needed, add it here, add a fixture that exercises it, and document
 it in this table.
+
+On top of the generic subset, `peer_roster` fixtures go through
+`check_peer_roster_semantics()`: `chat_overrides[].chat_id`,
+`peers[].logical_id`, and `peers[].local_open_id` must be unique. JSON Schema
+has no "unique by property" keyword, so this rule lives in the validator: it
+fails a violating `*.valid.json`, and its errors also count as a rejection
+reason for an `*.invalid.json`.
+
+## Runtime semantics not yet closed（运行时语义未闭环）
+
+This branch delivers the **data structures and the contract only**. The
+following runtime behaviors are follow-up implementation items; consumers MUST
+NOT assume they are implemented on this branch:
+
+* `guard.py` / `protocol.py` canonical footer output — `protocol.py` still
+  embeds the v0.1 line `—— 群聊技术接力 <turn>/<max> · 发 /stop 随时叫停` and
+  `guard.py` still writes informal `footer_reason` strings; the canonical form
+  is `—— 接力 <local_turn_count>/<relay_max_turns> · peer_turn=<last_peer_turn or ?> · id=<message_id>`;
+* writing `last_peer_turn` back into `RelayState` after parsing a peer footer;
+* `[PEER_STOP]` inbound interception at the inbound layer before any LLM call;
+* honoring the `auto_relay_enabled` hard gate in the adapter.
+
+The schemas, their `description` fields, and the fixtures are the contract those
+implementations must converge on.
 
 ## v0.2 renames enforced by the schemas
 
@@ -159,3 +195,4 @@ it in this table.
 1. `python tools/schema/build.py --check`
 2. `python tools/schema/validate.py`
 3. `python -m unittest discover -s tests -v`
+4. `npx -y -p typescript@5 tsc --strict --noEmit packages/dsh-adapter-spec/types.ts`

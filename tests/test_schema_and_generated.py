@@ -123,6 +123,30 @@ class TestSchemaSingleSource(unittest.TestCase):
         self.assertIn("relay_turn_count", joined)  # v0.1 field must be rejected
         self.assertIn("relay_max_turns", joined)
 
+    def test_peer_roster_unique_keys_are_rejected(self) -> None:
+        registry = VALIDATE.SchemaRegistry(SCHEMA_DIR)
+        instance = json.loads(
+            (FIXTURE_DIR / "peer_roster.invalid.json").read_text(encoding="utf-8")
+        )
+        # The fixture is schema-valid on purpose: only the roster-specific
+        # uniqueness rules may reject it.
+        self.assertFalse(
+            VALIDATE.validate(
+                instance, registry.schemas["peer_roster"], registry, "peer_roster"
+            )
+        )
+        errors = VALIDATE.check_peer_roster_semantics(instance)
+        joined = "\n".join(errors)
+        self.assertEqual(len(errors), 3)
+        self.assertIn("peers[1].logical_id", joined)
+        self.assertIn("peers[2].local_open_id", joined)
+        self.assertIn("chat_overrides[1].chat_id", joined)
+
+        valid = json.loads(
+            (FIXTURE_DIR / "peer_roster.valid.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(VALIDATE.check_peer_roster_semantics(valid), [])
+
     def test_all_schemas_are_v02_and_closed(self) -> None:
         schema_files = sorted(SCHEMA_DIR.glob("*.schema.json"))
         self.assertGreaterEqual(len(schema_files), 4)
@@ -218,7 +242,7 @@ class TestSchemaSingleSource(unittest.TestCase):
         self.assertEqual(state.local_turn_count, 3)
 
         plan = RelayPlanFactory.make_text(peer)
-        self.assertEqual(plan.footer, "—— 接力 1/4 · id=om_1")
+        self.assertEqual(plan.footer, "—— 接力 1/4 · peer_turn=? · id=om_1")
         self.assertEqual(plan.footer_reason, plan.footer)
         self.assertEqual(plan.delivery_mode, DeliveryMode.TEXT_RELAY)
         self.assertEqual(plan.marker, ControlMarker.HANDOFF)
@@ -279,7 +303,7 @@ class RelayPlanFactory:
             body='<at user_id="ou_dsh_local">大肥鱼</at>\nhello',
             target_peer=peer,
             marker=ControlMarker.HANDOFF,
-            footer="—— 接力 1/4 · id=om_1",
+            footer="—— 接力 1/4 · peer_turn=? · id=om_1",
             at=AtTarget(open_id=peer.local_open_id, display_name=peer.display_name),
         )
 

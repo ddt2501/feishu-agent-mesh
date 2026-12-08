@@ -33,6 +33,7 @@
     },
     "auto_relay_enabled": {
       "type": "boolean",
+      "default": false,
       "description": "HARD GATE: MUST remain false until this node's dedicated read-only peer session is verified ready. When false the adapter MUST NOT auto-submit peer turns even if `owner_activated` and `relay_enabled` are true; a normal owner turn is unaffected."
     },
     "relay_max_turns": {

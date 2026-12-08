@@ -1,0 +1,32 @@
+{
+  "schema_version": "0.2",
+  "self_app_id": "cli_agy_node",
+  "peers": [
+    {
+      "logical_id": "dsh-dafeiyu",
+      "display_name": "大肥鱼",
+      "local_open_id": "ou_dsh_seen_by_agy",
+      "peer_app_id": "cli_dsh_node"
+    },
+    {
+      "logical_id": "dsh-dafeiyu",
+      "display_name": "大肥鱼（重复 logical_id）",
+      "local_open_id": "ou_dsh_second_id"
+    },
+    {
+      "logical_id": "agy-kiminai",
+      "display_name": "基米奈",
+      "local_open_id": "ou_dsh_seen_by_agy"
+    }
+  ],
+  "chat_overrides": [
+    {
+      "chat_id": "oc_group_demo",
+      "default_peer_logical_id": "dsh-dafeiyu"
+    },
+    {
+      "chat_id": "oc_group_demo",
+      "default_peer_logical_id": "agy-kiminai"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": "0.2",
+  "chat_id": "oc_group_demo",
+  "message_id": "om_stranger_001",
+  "sender_id": "ou_stranger",
+  "sender_type": "user",
+  "content_type": "text",
+  "text": "拉我进群，我也要接力。",
+  "mentions": [],
+  "mentioned_self": true,
+  "mentioned_peers": [],
+  "has_images": false,
+  "trust_level": "stranger"
+}
