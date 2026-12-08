@@ -92,8 +92,12 @@ def _make_guard_env():
         peer_app_id="cli_dsh_node",
     )
     roster.register(peer)
-    state = RelayState(chat_id="oc_group_demo", relay_max_turns=4)
-    state.owner_activated = True
+    state = RelayState(
+        chat_id="oc_group_demo",
+        relay_max_turns=4,
+        owner_activated=True,
+        auto_relay_enabled=True,
+    )
     return MeshRelayGuard(policy), state, roster, peer
 
 

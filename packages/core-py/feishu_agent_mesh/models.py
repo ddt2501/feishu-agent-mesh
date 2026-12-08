@@ -24,7 +24,7 @@ validate against the schemas and raise :class:`WireError` on any violation.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import models_generated as _generated
 from .models_generated import (
@@ -291,6 +291,7 @@ class PeerRoster(_WireMixin, _generated.PeerRoster):
         self.self_app_id = value or ""
 
     def register(self, peer: PeerIdentity) -> None:
+        _require_peer(peer)
         self.peers[peer.logical_id] = peer
 
     def find_by_open_id(self, open_id: str) -> Optional[PeerIdentity]:
@@ -318,8 +319,30 @@ class PeerRoster(_WireMixin, _generated.PeerRoster):
                 return peer
         return None
 
-    def single_trusted_peer(self) -> Optional[PeerIdentity]:
-        trusted = [p for p in self.peers.values() if p.trusted_for_relay]
+    def is_peer_trusted_in_chat(self, peer: PeerIdentity, chat_id: str) -> bool:
+        override = self.chat_override(chat_id) if chat_id else None
+        if override is not None and override.trusted_for_relay is not None:
+            return override.trusted_for_relay
+        return peer.trusted_for_relay
+
+    def default_peer_for_chat(self, chat_id: str) -> Optional[PeerIdentity]:
+        override = self.chat_override(chat_id)
+        if override is None or not override.default_peer_logical_id:
+            return None
+        peer = self.peers.get(override.default_peer_logical_id)
+        if peer is not None and self.is_peer_trusted_in_chat(peer, chat_id):
+            return peer
+        return None
+
+    def single_trusted_peer(self, chat_id: str = "") -> Optional[PeerIdentity]:
+        if chat_id:
+            trusted = [
+                p
+                for p in self.peers.values()
+                if self.is_peer_trusted_in_chat(p, chat_id)
+            ]
+        else:
+            trusted = [p for p in self.peers.values() if p.trusted_for_relay]
         return trusted[0] if len(trusted) == 1 else None
 
     def chat_override(self, chat_id: str) -> Optional[ChatOverride]:
@@ -341,6 +364,7 @@ class RelayPolicy:
     owner_open_ids: Tuple[str, ...]
     default_max_turns: int = DEFAULT_RELAY_MAX_TURNS
     allow_auto_bind_on_owner_group: bool = True
+    fail_closed_auto_relay_on_peer_stop: bool = False
 
     def clamp_turns(self, value: int) -> int:
         return max(MIN_RELAY_MAX_TURNS, min(MAX_RELAY_MAX_TURNS, int(value)))
@@ -424,7 +448,9 @@ class RelayState(_WireMixin, _generated.RelayState):
 
     @relay_turn_count.setter
     def relay_turn_count(self, value: int) -> None:
-        self.local_turn_count = max(0, int(value or 0))
+        self.local_turn_count = _require_int(
+            "RelayState.relay_turn_count", value, minimum=0
+        )
 
 
 def _mention_from_any(mention: Any) -> Mention:
@@ -499,6 +525,8 @@ class InboundDecision:
     peer: Optional[PeerIdentity] = None
     turn_index: int = 0
     is_final_turn: bool = False
+    trust_level: TrustLevel = TrustLevel.GROUP_MEMBER
+    peer_stop_plans: List["OutboundPlan"] = field(default_factory=list)
 
 
 @dataclass(init=False)

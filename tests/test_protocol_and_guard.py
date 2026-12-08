@@ -142,6 +142,23 @@ class TestFeishuAgentMesh(unittest.TestCase):
         )
         self.assertEqual(d_owner_chat.action, "ignore")
         self.assertTrue(state.owner_activated)
+        self.assertFalse(state.auto_relay_enabled)
+
+        # 3b. Peer bot blocked while auto_relay_enabled is False (fail-closed default)
+        d_disabled = guard.evaluate_inbound(
+            InboundMessage("oc_group_demo", "m2b", "ou_dsh_seen_by_agy", "app", "hi", True),
+            state,
+            roster,
+        )
+        self.assertEqual(d_disabled.action, "ignore")
+        self.assertEqual(d_disabled.reason, "auto_relay_disabled")
+        self.assertEqual(state.local_turn_count, 0)
+
+        # Owner explicitly enables auto_relay after read-only peer session is ready
+        guard.set_auto_relay_enabled(
+            "ou_owner_agy_scope", state, True, read_only_session_ready=True
+        )
+        self.assertTrue(state.auto_relay_enabled)
 
         # 4. Authorized peer turn 1/2: MUST enforce readonly + disable media mount & outbound images
         d_p1 = guard.evaluate_inbound(
@@ -216,6 +233,9 @@ class TestFeishuAgentMesh(unittest.TestCase):
     def test_multi_peer_handoff_and_unknown_target_fallback(self) -> None:
         guard, state, roster = _make_guard_and_roster()
         state.owner_activated = True
+        guard.set_auto_relay_enabled(
+            "ou_owner_agy_scope", state, True, read_only_session_ready=True
+        )
         state.relay_max_turns = 4
         roster.register(
             PeerIdentity(
