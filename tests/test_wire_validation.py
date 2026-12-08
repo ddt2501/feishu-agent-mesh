@@ -42,10 +42,16 @@ from feishu_agent_mesh.wire import at_target_from_wire  # noqa: E402
 
 def _load_tool(name: str):
     path = TOOLS_DIR / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"mesh_wire_{name}", path)
+    module_name = f"mesh_wire_{name}"
+    spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(module_name, None)
+        raise
     return module
 
 
@@ -458,6 +464,138 @@ class TestToWireSelfValidates(unittest.TestCase):
                 )
 
 
+class TestBodyContractAppliesToBothDirections(unittest.TestCase):
+    def test_from_wire_rejects_body_with_at_tag_or_placeholder(self) -> None:
+        """The tag-free body rule is a contract check, not a to_wire-only hook."""
+        plan = _fixture("outbound_plan")
+        leaking = [
+            'hello <at user_id="ou_peer">Peer</at>',
+            'hello <AT user_id="ou_peer">Peer</AT>',
+            "hello @_user_1 world",
+            "hello @_user_",
+        ]
+        for body in leaking:
+            payload = _copy(plan)
+            payload["body"] = body
+            with self.subTest(body=body):
+                with self.assertRaises(WireError) as ctx:
+                    from_wire(OutboundPlan, payload)
+                self.assertIn("body", str(ctx.exception))
+
+    def test_body_rule_uses_word_boundaries(self) -> None:
+        """`<attachment>` / `@_user_name` are prose, not tags or placeholders."""
+        plan = _copy(_fixture("outbound_plan"))
+        body = '见附件 <attachment id="om_file"/> 与 @_user_name 字样'
+        plan["body"] = body
+        rebuilt = from_wire(OutboundPlan, plan)
+        self.assertEqual(rebuilt.body, body)
+        self.assertEqual(rebuilt.to_wire()["body"], body)
+
+
+class TestSemanticChecks(unittest.TestCase):
+    def test_dangling_chat_override_default_is_rejected(self) -> None:
+        roster = _copy(_fixture("peer_roster"))
+        roster["chat_overrides"][0]["default_peer_logical_id"] = "ghost-peer"
+        with self.assertRaises(WireError) as ctx:
+            from_wire(PeerRoster, roster)
+        message = str(ctx.exception)
+        self.assertIn("default_peer_logical_id", message)
+        self.assertIn("ghost-peer", message)
+
+        fixture = json.loads(
+            (FIXTURE_DIR / "peer_roster.dangling_default.invalid.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        errors = VALIDATE.validate_payload("peer_roster", fixture)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("does not resolve", errors[0])
+
+    def test_turn_counts_above_the_cap_are_rejected(self) -> None:
+        relay = _fixture("relay_state")  # relay_max_turns = 4, local_turn_count = 2
+
+        over = _copy(relay)
+        over["local_turn_count"] = 10
+        with self.assertRaises(WireError) as ctx:
+            from_wire(RelayState, over)
+        self.assertIn("relay_max_turns", str(ctx.exception))
+
+        last = _copy(relay)
+        last["last_peer_turn"] = 5
+        with self.assertRaises(WireError) as ctx:
+            from_wire(RelayState, last)
+        self.assertIn("last_peer_turn", str(ctx.exception))
+
+        fixture = json.loads(
+            (FIXTURE_DIR / "relay_state.over_max.invalid.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        errors = VALIDATE.validate_payload("relay_state", fixture)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("exceeds relay_max_turns", errors[0])
+
+        # to_wire() runs the same semantic rule on runtime state.
+        state = RelayState(chat_id="oc_group_demo", relay_max_turns=4)
+        state.local_turn_count = 10
+        with self.assertRaises(WireError) as ctx:
+            state.to_wire()
+        self.assertIn("relay_max_turns", str(ctx.exception))
+
+
+class TestModelConstructorGuards(unittest.TestCase):
+    def test_roster_rejects_duplicate_logical_id_instead_of_dropping(self) -> None:
+        first = PeerIdentity(
+            logical_id="dsh-dafeiyu",
+            display_name="大肥鱼",
+            local_open_id="ou_first",
+        )
+        second = PeerIdentity(
+            logical_id="dsh-dafeiyu",
+            display_name="重复的大肥鱼",
+            local_open_id="ou_second",
+        )
+        with self.assertRaises(ValueError) as ctx:
+            PeerRoster(self_app_id="cli_agy_node", peers=[first, second])
+        message = str(ctx.exception)
+        self.assertIn("duplicate", message)
+        self.assertIn("dsh-dafeiyu", message)
+
+        # Distinct peers still normalize normally.
+        roster = PeerRoster(
+            self_app_id="cli_agy_node",
+            peers=[
+                first,
+                PeerIdentity(
+                    logical_id="agy-kiminai",
+                    display_name="基米奈",
+                    local_open_id="ou_agy",
+                ),
+            ],
+        )
+        self.assertEqual(sorted(roster.peers), ["agy-kiminai", "dsh-dafeiyu"])
+
+    def test_relay_state_rejects_out_of_range_values(self) -> None:
+        for kwargs in (
+            {"relay_max_turns": 0},
+            {"relay_max_turns": 13},
+            {"relay_turn_count": -1},
+            {"local_turn_count": -3},
+        ):
+            with self.subTest(**kwargs):
+                with self.assertRaises(ValueError):
+                    RelayState(chat_id="oc_group_demo", **kwargs)
+
+        # The valid boundaries are kept as-is (no silent clamping).
+        self.assertEqual(
+            RelayState(chat_id="oc_group_demo", relay_max_turns=1).relay_max_turns, 1
+        )
+        state = RelayState(chat_id="oc_group_demo", relay_max_turns=12)
+        self.assertEqual(state.relay_max_turns, 12)
+        state.local_turn_count = 12
+        self.assertEqual(state.to_wire()["local_turn_count"], 12)
+
+
 class TestPeerStopFrame(unittest.TestCase):
     FRAME = '<at user_id="ou_dsh_seen_by_agy">大肥鱼</at>\n[PEER_STOP]'
 
@@ -478,6 +616,26 @@ class TestPeerStopFrame(unittest.TestCase):
             '<at user_id="ou_peer">X</at> extra\n[PEER_STOP]',
             '<at user_id="ou_peer">X</at>\n[PEER_STOP]\n还有话',
             '<at user_id="ou_peer">X</at>\n[PEER_STOPPED]',
+        ]
+        for text in rejected:
+            with self.subTest(text=text):
+                self.assertFalse(parse_peer_stop(text))
+
+    def test_exactly_one_at_tag_is_required(self) -> None:
+        rejected = [
+            '<at user_id="ou_a">A</at><at user_id="ou_b">B</at>\n[PEER_STOP]',
+            '<at user_id="ou_a">A</at>\n<at user_id="ou_b">B</at>\n[PEER_STOP]',
+            '<at user_id="ou_a"><at user_id="ou_b">B</at></at>\n[PEER_STOP]',
+        ]
+        for text in rejected:
+            with self.subTest(text=text):
+                self.assertFalse(parse_peer_stop(text))
+
+    def test_frame_is_case_sensitive_per_schema(self) -> None:
+        rejected = [
+            '<at user_id="ou_peer">X</at>\n[peer_stop]',
+            '<at user_id="ou_peer">X</at>\n[Peer_Stop]',
+            '<AT user_id="ou_peer">X</AT>\n[PEER_STOP]',
         ]
         for text in rejected:
             with self.subTest(text=text):
@@ -547,25 +705,58 @@ class TestTypeScriptContract(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn(
-            "sendPlainTextRelay(chatId: string, plan: OutboundPlanForAdapter)"
+            "sendPlainTextRelay(chatId: string, plan: TextRelayPlan)"
             ": Promise<void>;",
             ts,
         )
         self.assertIn(
-            "sendOwnerReportCard(\n    chatId: string,\n    plan: "
-            "OutboundPlanForAdapter,\n  ): Promise<void>;",
-            ts,
-        )
-        self.assertIn(
-            "sendPeerStop(chatId: string, plan: OutboundPlanForAdapter)"
+            "sendOwnerReportCard(chatId: string, plan: CardReportPlan)"
             ": Promise<void>;",
             ts,
         )
+        self.assertIn(
+            "sendPeerStop(chatId: string, plan: PeerStopPlan)"
+            ": Promise<void>;",
+            ts,
+        )
+        self.assertIn(
+            'export type PeerStopPlan = TextRelayPlan & { body: "[PEER_STOP]" };',
+            ts,
+        )
+        # The send methods are narrowed by plan kind; the wide union must not
+        # come back as their parameter type.
+        self.assertNotIn("plan: OutboundPlanForAdapter", ts)
+        self.assertNotIn("plan: OutboundPlan", ts)
         self.assertIn(
             "onTurnEvent(handler: (event: TurnEvent) => void): () => void;", ts
         )
         self.assertNotIn("textWithAtTag", ts)
-        self.assertNotIn("textWithAtTag: string", ts)
+
+    def test_compile_time_negative_tests_cover_the_narrowed_signatures(self) -> None:
+        path = REPO_ROOT / "packages/dsh-adapter-spec/type-tests.ts"
+        source = path.read_text(encoding="utf-8")
+        # CI compiles this file with `tsc --strict --noEmit`; an unused
+        # @ts-expect-error fails the build, so these are live assertions.
+        self.assertIn(
+            "// @ts-expect-error a card_report plan must not be sent "
+            "through the plain-text relay",
+            source,
+        )
+        self.assertIn(
+            'adapter.sendPlainTextRelay("oc_group_demo", cardReportPlan);', source
+        )
+        self.assertIn(
+            "// @ts-expect-error a text_relay plan must not be sent "
+            "through the owner card path",
+            source,
+        )
+        self.assertIn(
+            'adapter.sendOwnerReportCard("oc_group_demo", textRelayPlan);', source
+        )
+        self.assertIn(
+            "// @ts-expect-error sendPeerStop only accepts the literal",
+            source,
+        )
 
     def test_turn_event_is_a_discriminated_union(self) -> None:
         ts = (REPO_ROOT / "packages/dsh-adapter-spec/types.ts").read_text(

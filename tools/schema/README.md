@@ -7,22 +7,42 @@ protocol. Everything else is derived or checked:
 protocol/schema/*.schema.json  (draft 2020-12, additionalProperties: false)
         │
         ├─ tools/schema/build.py ──► packages/dsh-adapter-spec/types.generated.ts
-        │                        └─► packages/core-py/feishu_agent_mesh/models_generated.py
+        │                        ├─► packages/core-py/feishu_agent_mesh/models_generated.py
+        │                        └─► packages/core-py/feishu_agent_mesh/schema/*.schema.json
+        │                            (byte-identical package data for the installed wheel)
         │
         └─ tools/schema/validate.py ──► protocol/fixtures/*.{valid,invalid}.json
+                 └── thin CLI over feishu_agent_mesh/contract.py (the one kernel)
 
+packages/core-py/.../contract.py         (validator kernel + semantic rules)
 packages/dsh-adapter-spec/types.ts       (handwritten thin layer: re-export + adapter)
 packages/core-py/.../models.py           (handwritten thin layer: re-export + legacy aliases + behavior)
 packages/core-py/.../wire.py             (handwritten wire layer: to_wire() / from_wire())
 ```
 
-Uniqueness **by property** (JSON Schema cannot express it) is guaranteed by the
-roster-specific checks in `validate.py`: duplicate `chat_overrides[].chat_id`,
-`peers[].logical_id`, or `peers[].local_open_id` values are rejected. Those
-checks are exposed as `validate_with_semantics()` (schema + semantics) and
-`validate_payload(schema_name, payload)`; fixtures, tests, and the runtime
+Uniqueness **by property** (JSON Schema cannot express it) and the other
+relational rules are guaranteed by the semantic checks in
+`packages/core-py/feishu_agent_mesh/contract.py`:
+
+* duplicate `peers[].logical_id`, `peers[].local_open_id`, or
+  `chat_overrides[].chat_id` are rejected;
+* every `chat_overrides[].default_peer_logical_id` must resolve in `peers`;
+* `relay_state.local_turn_count` (and `last_peer_turn` when present) must not
+  exceed `relay_max_turns`;
+* `outbound_plan.body` must not contain an `<at>` tag or `@_user_N`
+  placeholder in either direction.
+
+Those checks are exposed as `validate_with_semantics()` (schema + semantics)
+and `validate_payload(schema_name, payload)`; fixtures, tests, and the runtime
 `wire.py` all call the same functions, so the fixture gate and runtime decoding
-cannot drift apart.
+cannot drift apart. `tools/schema/validate.py` is only the CLI driver: it adds
+`packages/core-py` to `sys.path` and re-exports the kernel.
+
+The schema files are also **package data**: `build.py` mirrors
+`protocol/schema/*.schema.json` into
+`packages/core-py/feishu_agent_mesh/schema/`, and `build.py --check` fails
+(exit 1) when the two copies differ byte-for-byte, so an installed wheel always
+validates against the same contract as the fixture gate.
 
 The generator and validator use **Python 3.10+ standard library only** — no
 `jsonschema`, no `datamodel-code-generator`, no npm dependency.
@@ -33,18 +53,20 @@ The generator and validator use **Python 3.10+ standard library only** — no
 # Regenerate both artifacts after changing a schema
 python tools/schema/build.py
 
-# CI gate: fail (exit 1) when generated artifacts are stale
+# CI gate: fail (exit 1) when generated artifacts or the packaged schema
+# copy are stale
 python tools/schema/build.py --check
 
-# Validate every fixture against its schema (4 valid + 4 invalid counter-examples)
+# Validate every fixture against its schema (4 valid + 6 invalid counter-examples)
 python tools/schema/validate.py
 
-# Full test suite (includes drift + fixture tests)
+# Full test suite (drift + fixtures + packaging + wire contract)
 python -m unittest discover -s tests -v
 ```
 
 `--out PATH` overrides the destination: a directory writes both files there, a
-`.ts` or `.py` path writes just that artifact.
+`.ts` or `.py` path writes just that artifact. `--out` intentionally does not
+touch the packaged schema copy (it is only meaningful for the default layout).
 
 ## Generated artifacts: never edit by hand
 
@@ -76,7 +98,7 @@ The handwritten files are deliberately thin:
 ## Wire validation (`wire.py`)
 
 `from_wire()` is a **validator**, not a permissive projector. Before touching
-any key it runs the matching schema plus the roster semantic checks and raises
+any key it runs the matching schema plus the semantic checks and raises
 `WireError` for every violation:
 
 * missing required keys (never `KeyError`), wrong JSON types, unknown keys;
@@ -86,17 +108,26 @@ any key it runs the matching schema plus the roster semantic checks and raises
   rejected, never silently clamped to 12;
 * enums must be declared values (`trust_level="stranger"` is rejected);
 * duplicate `peers[].logical_id`, `peers[].local_open_id`, or
-  `chat_overrides[].chat_id` are rejected (same function as the fixture gate);
+  `chat_overrides[].chat_id` are rejected, and a chat override whose
+  `default_peer_logical_id` does not resolve is rejected (same function as the
+  fixture gate);
+* `local_turn_count` / `last_peer_turn` above `relay_max_turns` are rejected;
+* `body` carrying `<at ...>` or an `@_user_N` placeholder is rejected in
+  **both** directions (the same `check_outbound_plan_semantics()` call);
 * `schema_version` must be exactly `"0.2"`; a `"0.1"` payload raises
   `WireError` with a migration hint — there is no silent v0.1 compatibility.
 
 `to_wire()` re-validates its **own output** with the same function before
-returning it, and additionally rejects an `OutboundPlan.body` containing
-`<at` or `@_user_` (so a hand-built plan cannot bypass the
-“adapter renders the tag” rule). A model that violates the contract therefore
-fails at the wire boundary instead of producing an invalid payload. Both
-directions are covered by `tests/test_wire_validation.py`, including one
-assertion per `*.invalid.json` fixture.
+returning it, so a hand-built plan cannot bypass the “adapter renders the tag”
+rule and a model that violates the contract fails at the wire boundary instead
+of producing an invalid payload. Both directions are covered by
+`tests/test_wire_validation.py`, including one assertion per
+`*.invalid.json` fixture.
+
+The schemas are resolved through `importlib.resources` from the **installed
+package**, so a wheel needs no repository checkout; `tests/test_packaging.py`
+copies the package (and separately `pip install`s it into a temp dir) and
+asserts `to_wire()` / `from_wire()` still work with no `cannot locate` error.
 
 ## Adding or changing a field
 
@@ -159,14 +190,21 @@ canonical turn footer and the `[PEER_STOP]` inbound interception rule live in
 Naming is the mapping:
 
 ```
-protocol/fixtures/<schema_stem>.<valid|invalid>.json
+protocol/fixtures/<schema_stem>[.<label>].<valid|invalid>.json
 ```
+
+The optional label lets several counter-examples target the same schema
+(`relay_state.invalid.json` + `relay_state.over_max.invalid.json`); the stem
+must still name an existing schema.
 
 * `relay_state.valid.json` must validate against `relay_state.schema.json`.
 * `relay_state.invalid.json` must be **rejected** (counter-example guard). It
   keeps the v0.1 `relay_turn_count` field and an out-of-range
   `relay_max_turns`, so a silent schema rollback or a missing
   `additionalProperties: false` is caught.
+* `relay_state.over_max.invalid.json` is schema-valid on purpose
+  (`local_turn_count=10`, `relay_max_turns=4`): only the counter semantic check
+  can reject it.
 * `inbound_group_message.invalid.json` uses `trust_level: "stranger"`, an enum
   value the tri-state contract forbids.
 * `outbound_plan.invalid.json` declares `text_relay` without `at`, exercising
@@ -174,8 +212,11 @@ protocol/fixtures/<schema_stem>.<valid|invalid>.json
 * `peer_roster.invalid.json` is schema-valid on purpose: it duplicates
   `peers[].logical_id`, `peers[].local_open_id`, and
   `chat_overrides[].chat_id`, so only the roster semantic checks can reject it.
+* `peer_roster.dangling_default.invalid.json` is schema-valid on purpose: a
+  `chat_overrides[].default_peer_logical_id` points at a peer that is not in
+  `peers`.
 * `*.invalid.json` is expected to fail as a whole: either schema validation or
-  the roster semantic check may reject it.
+  the semantic checks may reject it.
 * A fixture whose schema stem does not exist is an error.
 
 ## Validator keyword subset
@@ -192,14 +233,19 @@ It is intentionally **not** a general JSON Schema implementation. If a new
 keyword is needed, add it here, add a fixture that exercises it, and document
 it in this table.
 
-On top of the generic subset, `peer_roster` fixtures go through
+On top of the generic subset, `peer_roster` payloads go through
 `check_peer_roster_semantics()`: `chat_overrides[].chat_id`,
-`peers[].logical_id`, and `peers[].local_open_id` must be unique. JSON Schema
-has no "unique by property" keyword, so this rule lives in the validator: it
-fails a violating `*.valid.json`, and its errors also count as a rejection
-reason for an `*.invalid.json`. The very same check is applied by
-`validate_with_semantics()` / `validate_payload()`, which `wire.py` imports, so
-the fixture gate and runtime decoding share one implementation.
+`peers[].logical_id`, and `peers[].local_open_id` must be unique and every
+`chat_overrides[].default_peer_logical_id` must resolve in `peers`.
+`relay_state` payloads go through `check_relay_state_semantics()` (counter
+ceiling), and `outbound_plan` payloads through
+`check_outbound_plan_semantics()` (tag-free body). JSON Schema has no
+"unique by property" or integer-relation keyword, so these rules live in
+`contract.py`: they fail a violating `*.valid.json`, and their errors also
+count as a rejection reason for an `*.invalid.json`. The very same checks are
+applied by `validate_with_semantics()` / `validate_payload()`, which `wire.py`
+uses for both directions, so the fixture gate and runtime decoding share one
+implementation.
 
 ## Canonical turn footer（已闭环）
 
@@ -285,7 +331,9 @@ implementations must converge on.
 
 `.github/workflows/schema.yml` runs on every push / pull request:
 
-1. `python tools/schema/build.py --check`
+1. `python tools/schema/build.py --check` (generated artifacts + packaged schema
+   copies)
 2. `python tools/schema/validate.py`
-3. `python -m unittest discover -s tests -v`
-4. `npx -y -p typescript@5 tsc --strict --noEmit packages/dsh-adapter-spec/types.ts`
+3. `python -m unittest discover -s tests -v` (includes the packaging tests)
+4. `npx -y -p typescript@5 tsc --strict --noEmit packages/dsh-adapter-spec/types.ts packages/dsh-adapter-spec/type-tests.ts`
+   (the negative `@ts-expect-error` cases are compile-time gates)

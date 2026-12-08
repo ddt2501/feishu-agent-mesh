@@ -180,7 +180,16 @@ class PeerRoster(_WireMixin, _generated.PeerRoster):
             return dict(peers)
         normalized: Dict[str, PeerIdentity] = {}
         for peer in peers:
-            normalized[peer.logical_id] = peer
+            key = peer.logical_id
+            if key in normalized:
+                # Silently overwriting would drop a peer from the roster (and
+                # from the wire array) without any error.
+                raise ValueError(
+                    f"duplicate peer logical_id {key!r} in peers; every peer "
+                    "must have a unique logical_id (first seen as "
+                    f"{normalized[key]!r})"
+                )
+            normalized[key] = peer
         return normalized
 
     @property
@@ -250,7 +259,12 @@ class RelayPolicy:
 
 @dataclass(init=False)
 class RelayState(_WireMixin, _generated.RelayState):
-    """Mutable per-group relay state and circuit breaker counters."""
+    """Mutable per-group relay state and circuit breaker counters.
+
+    Constructor arguments are validated, never clamped: ``relay_max_turns``
+    must be within 1..12 and ``local_turn_count`` must be >= 0 (``ValueError``
+    otherwise), so a misconfigured breaker fails loudly at construction.
+    """
 
     def __init__(
         self,
@@ -268,20 +282,31 @@ class RelayState(_WireMixin, _generated.RelayState):
         peer_stop_received: bool = False,
         schema_version: str = "0.2",
     ) -> None:
-        clamped_turns = max(
-            MIN_RELAY_MAX_TURNS,
-            min(MAX_RELAY_MAX_TURNS, int(relay_max_turns or DEFAULT_RELAY_MAX_TURNS)),
-        )
+        # Out-of-range values are a caller bug, not something to clamp: a
+        # silent clamp would hide a misconfigured circuit breaker.
+        if relay_max_turns is None:
+            relay_max_turns = DEFAULT_RELAY_MAX_TURNS
+        turns = int(relay_max_turns)
+        if not (MIN_RELAY_MAX_TURNS <= turns <= MAX_RELAY_MAX_TURNS):
+            raise ValueError(
+                f"relay_max_turns must be between {MIN_RELAY_MAX_TURNS} and "
+                f"{MAX_RELAY_MAX_TURNS}, got {relay_max_turns!r}"
+            )
         if local_turn_count is None:
             local_turn_count = relay_turn_count
+        count = int(local_turn_count)
+        if count < 0:
+            raise ValueError(
+                f"local_turn_count must be >= 0, got {local_turn_count!r}"
+            )
         super().__init__(
             schema_version=schema_version,
             chat_id=chat_id,
             owner_activated=bool(owner_activated),
             relay_enabled=bool(relay_enabled),
             auto_relay_enabled=bool(auto_relay_enabled),
-            relay_max_turns=clamped_turns,
-            local_turn_count=max(0, int(local_turn_count or 0)),
+            relay_max_turns=turns,
+            local_turn_count=count,
             last_peer_turn=last_peer_turn,
             peer_stop_received=bool(peer_stop_received),
             last_speaker_logical_id=last_speaker_logical_id or "",

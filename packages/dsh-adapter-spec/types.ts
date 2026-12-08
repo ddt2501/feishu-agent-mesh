@@ -165,18 +165,18 @@ export interface MeshRelayAdapter {
    * the adapter renders `plan.at` into a real
    * `<at user_id="{at.openId}">{at.displayName}</at>` tag (interactive cards
    * do not trigger peer @ callbacks), then appends `body` and `footer`.
-   * `plan.body` is tag-free and MUST be sent verbatim.
+   * `plan.body` is tag-free and MUST be sent verbatim. The parameter is the
+   * narrowed `TextRelayPlan`, so a `card_report` cannot be passed here.
    */
-  sendPlainTextRelay(chatId: string, plan: OutboundPlanForAdapter): Promise<void>;
+  sendPlainTextRelay(chatId: string, plan: TextRelayPlan): Promise<void>;
 
   /**
    * Send a `card_report` plan as a rich Card 2.0 to the human owner. The card
    * MUST NOT contain an `<at>` tag; `body` and `footer` come from the plan.
+   * The parameter is the narrowed `CardReportPlan`, so a `text_relay` plan
+   * cannot be passed here.
    */
-  sendOwnerReportCard(
-    chatId: string,
-    plan: OutboundPlanForAdapter,
-  ): Promise<void>;
+  sendOwnerReportCard(chatId: string, plan: CardReportPlan): Promise<void>;
 
   /**
    * Send the `[PEER_STOP]` control frame. `plan` MUST be a `text_relay` plan
@@ -186,7 +186,7 @@ export interface MeshRelayAdapter {
    * BEFORE any LLM call, set `RelayState.peerStopReceived`, and stay silent; it
    * is never forwarded as a prompt.
    */
-  sendPeerStop(chatId: string, plan: OutboundPlanForAdapter): Promise<void>;
+  sendPeerStop(chatId: string, plan: PeerStopPlan): Promise<void>;
 
   /**
    * Submit one peer-triggered turn. The adapter MUST route it to a read-only

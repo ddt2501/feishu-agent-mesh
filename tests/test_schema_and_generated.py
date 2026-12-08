@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,14 +38,26 @@ from feishu_agent_mesh import (  # noqa: E402
 
 def _load_tool(name: str):
     path = TOOLS_DIR / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"mesh_{name}", path)
+    module_name = f"mesh_{name}"
+    spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Register before executing: dataclasses (used by build.py) resolves the
+    # defining module through sys.modules.
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(module_name, None)
+        raise
     return module
 
 
 VALIDATE = _load_tool("validate")
+BUILD = _load_tool("build")
+PACKAGE_SCHEMA_DIR = (
+    REPO_ROOT / "packages" / "core-py" / "feishu_agent_mesh" / "schema"
+)
 
 
 def _schema(name: str) -> dict:
@@ -97,6 +110,61 @@ class TestSchemaSingleSource(unittest.TestCase):
             msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
         )
         self.assertIn("up to date", result.stdout)
+
+    def test_packaged_schema_copies_are_byte_identical(self) -> None:
+        """The wheel copy is package data; `--check` must fail when it drifts."""
+        self.assertEqual(BUILD.package_schema_drift(), [])
+        self.assertEqual(
+            sorted(path.name for path in PACKAGE_SCHEMA_DIR.glob("*.schema.json")),
+            sorted(path.name for path in SCHEMA_DIR.glob("*.schema.json")),
+        )
+        for path in sorted(SCHEMA_DIR.glob("*.schema.json")):
+            self.assertEqual(
+                path.read_bytes(),
+                (PACKAGE_SCHEMA_DIR / path.name).read_bytes(),
+                f"{path.name} must be mirrored byte-for-byte",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            proto = Path(td) / "protocol"
+            packaged = Path(td) / "packaged"
+            proto.mkdir()
+            packaged.mkdir()
+            for path in sorted(SCHEMA_DIR.glob("*.schema.json")):
+                shutil.copy2(path, proto / path.name)
+                shutil.copy2(path, packaged / path.name)
+            self.assertEqual(BUILD.package_schema_drift(proto, packaged), [])
+
+            tampered = packaged / "relay_state.schema.json"
+            tampered.write_bytes(tampered.read_bytes() + b"\n")
+            drift = BUILD.package_schema_drift(proto, packaged)
+            self.assertTrue(
+                any(
+                    "relay_state.schema.json" in problem and "differs" in problem
+                    for problem in drift
+                ),
+                drift,
+            )
+
+            (packaged / "peer_roster.schema.json").unlink()
+            (packaged / "ghost.schema.json").write_text("{}", encoding="utf-8")
+            joined = "\n".join(BUILD.package_schema_drift(proto, packaged))
+            self.assertIn("missing", joined)
+            self.assertIn("stale", joined)
+
+    def test_check_prints_the_packaged_schema_gate(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "tools/schema/build.py", "--check"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        self.assertIn("byte-identical", result.stdout)
 
     def test_check_exits_nonzero_on_tampered_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

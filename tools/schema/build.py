@@ -36,6 +36,12 @@ DEFAULT_TS_OUT = REPO_ROOT / "packages" / "dsh-adapter-spec" / "types.generated.
 DEFAULT_PY_OUT = (
     REPO_ROOT / "packages" / "core-py" / "feishu_agent_mesh" / "models_generated.py"
 )
+# The wheel needs the schemas at runtime (`feishu_agent_mesh.contract` resolves
+# them with importlib.resources), so the repo source of truth is mirrored
+# byte-for-byte into package data. `--check` compares both copies.
+PACKAGE_SCHEMA_DIR = (
+    REPO_ROOT / "packages" / "core-py" / "feishu_agent_mesh" / "schema"
+)
 
 # Stable emission order; any additional schema file is appended alphabetically.
 SCHEMA_ORDER: Tuple[str, ...] = (
@@ -600,6 +606,54 @@ def _rel(path: Path) -> str:
         return path.as_posix()
 
 
+def package_schema_drift(
+    schema_dir: Path = SCHEMA_DIR,
+    package_dir: Path = PACKAGE_SCHEMA_DIR,
+) -> List[str]:
+    """Return byte-level problems between the repo schemas and the wheel copy."""
+    problems: List[str] = []
+    repo_files = {
+        path.name: path for path in sorted(Path(schema_dir).glob("*.schema.json"))
+    }
+    package_files = {
+        path.name: path for path in sorted(Path(package_dir).glob("*.schema.json"))
+    }
+    for name, source in repo_files.items():
+        copy = package_files.get(name)
+        if copy is None:
+            problems.append(f"{name}: missing from {_rel(package_dir)}")
+        elif source.read_bytes() != copy.read_bytes():
+            problems.append(f"{name}: copy differs from {_rel(schema_dir)}")
+    for name in sorted(set(package_files) - set(repo_files)):
+        problems.append(f"{name}: stale copy in {_rel(package_dir)}")
+    return problems
+
+
+def sync_packaged_schemas(
+    schema_dir: Path = SCHEMA_DIR,
+    package_dir: Path = PACKAGE_SCHEMA_DIR,
+) -> List[str]:
+    """Mirror the schema directory into package data byte-for-byte.
+
+    Returns the copied file names. Stale files (schemas that were deleted or
+    renamed) are removed so the wheel cannot ship a retired contract.
+    """
+    package_dir = Path(package_dir)
+    package_dir.mkdir(parents=True, exist_ok=True)
+    repo_files = {
+        path.name: path for path in sorted(Path(schema_dir).glob("*.schema.json"))
+    }
+    for name, source in repo_files.items():
+        target = package_dir / name
+        source_bytes = source.read_bytes()
+        if not target.is_file() or target.read_bytes() != source_bytes:
+            target.write_bytes(source_bytes)
+    for stale in package_dir.glob("*.schema.json"):
+        if stale.name not in repo_files:
+            stale.unlink()
+    return sorted(repo_files)
+
+
 def _diff_summary(expected: str, actual: str, target: Path, limit: int = 120) -> str:
     diff = list(
         difflib.unified_diff(
@@ -644,6 +698,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     contents = (ts_content, py_content)
     targets = _targets(args.out)
+    default_schema_dir = Path(args.schema_dir).resolve() == SCHEMA_DIR.resolve()
 
     if args.check:
         drifted = False
@@ -656,6 +711,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             drifted = True
             print(f"DRIFTED  {_rel(path)}", file=sys.stderr)
             print(_diff_summary(expected, actual, path), file=sys.stderr)
+        # The wheel copy only mirrors the repository's default schema dir.
+        if args.out is None and default_schema_dir:
+            problems = package_schema_drift()
+            if problems:
+                drifted = True
+                for problem in problems:
+                    print(f"DRIFTED  {problem}", file=sys.stderr)
+                print(
+                    "packaged schema copies are stale; run: "
+                    "python tools/schema/build.py",
+                    file=sys.stderr,
+                )
+            else:
+                count = len(list(PACKAGE_SCHEMA_DIR.glob("*.schema.json")))
+                print(
+                    f"OK       {_rel(PACKAGE_SCHEMA_DIR)} "
+                    f"({count} file(s), byte-identical)"
+                )
         if drifted:
             print(
                 "generated models are stale; run: python tools/schema/build.py",
@@ -669,6 +742,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents[index], encoding="utf-8", newline="\n")
         print(f"generated {_rel(path)} ({len(contents[index].splitlines())} lines)")
+    if args.out is None and default_schema_dir:
+        synced = sync_packaged_schemas()
+        print(
+            f"synced {len(synced)} schema file(s) -> {_rel(PACKAGE_SCHEMA_DIR)}"
+        )
     return 0
 
 

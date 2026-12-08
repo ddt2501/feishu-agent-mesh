@@ -13,32 +13,37 @@ that are deliberately NOT wire fields:
 Contract-first rules enforced here:
 
 * ``from_wire()`` VALIDATES the payload against the matching schema plus the
-  roster semantic checks (shared with ``tools/schema/validate.py``) BEFORE it
-  touches any key. A bad payload always raises :class:`WireError`; a missing
-  required key is never a ``KeyError``. Booleans must be real JSON booleans
-  (``"false"`` is rejected instead of being coerced by ``bool()``), integers
-  must be integers (``999`` is rejected instead of being clamped), enums must
-  be declared values, duplicate roster keys are rejected, and
-  ``schema_version`` must be exactly ``"0.2"`` (v0.1 must be migrated).
+  semantic checks (:mod:`feishu_agent_mesh.contract`, the same kernel the
+  fixture gate uses) BEFORE it touches any key. A bad payload always raises
+  :class:`WireError`; a missing required key is never a ``KeyError``. Booleans
+  must be real JSON booleans (``"false"`` is rejected instead of being coerced
+  by ``bool()``), integers must be integers (``999`` is rejected instead of
+  being clamped), enums must be declared values, duplicate roster keys and
+  dangling chat-override defaults are rejected, and ``schema_version`` must be
+  exactly ``"0.2"`` (v0.1 must be migrated).
 * ``to_wire()`` validates its OWN output with the same function before
   returning it. It emits only schema-declared keys and omits
   ``None`` / empty-string / empty-list optional values (``dataclasses.asdict``
   would leak ``null`` and the legacy fields, which the closed schemas reject).
-  ``OutboundPlan.body`` must not contain an ``<at>`` tag or ``@_user_N``
-  placeholder, so hand-built plans cannot bypass the adapter-renders-``<at>``
-  contract.
+* ``OutboundPlan.body`` must not contain an ``<at>`` tag or ``@_user_N``
+  placeholder in EITHER direction; that rule lives in
+  ``contract.check_outbound_plan_semantics()`` so a hand-built plan cannot
+  bypass the adapter-renders-``<at>`` contract on the way out, and an inbound
+  plan cannot smuggle one in.
+* The schema set ships INSIDE this package (``feishu_agent_mesh/schema/``,
+  package data) and is located with ``importlib.resources``; no repository
+  checkout is needed after ``pip install``.
 
 ``from_wire(to_wire(x)); to_wire(...)`` is stable for every valid model.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import re
 from enum import Enum
-from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Type, TypeVar
 
+from . import contract
 from .models import (
     AtTarget,
     ChatOverride,
@@ -84,35 +89,8 @@ _T = TypeVar("_T")
 
 
 # --------------------------------------------------------------------------- #
-# Shared contract validator (tools/schema/validate.py is the one implementation)
+# Shared contract kernel (feishu_agent_mesh.contract is the one implementation)
 # --------------------------------------------------------------------------- #
-
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-_VALIDATOR_PATH = _REPO_ROOT / "tools" / "schema" / "validate.py"
-_SCHEMA_DIR = _REPO_ROOT / "protocol" / "schema"
-
-_validator_module: Any = None
-
-
-def _validator() -> Any:
-    """Load ``tools/schema/validate.py`` lazily (standalone, zero-dependency)."""
-    global _validator_module
-    if _validator_module is None:
-        if not _VALIDATOR_PATH.is_file():
-            raise WireError(
-                "cannot locate tools/schema/validate.py relative to the package; "
-                "the v0.2 wire layer validates against protocol/schema/*.schema.json "
-                "(the single source of truth) and cannot run without it"
-            )
-        spec = importlib.util.spec_from_file_location(
-            "feishu_agent_mesh._schema_validator", _VALIDATOR_PATH
-        )
-        if spec is None or spec.loader is None:
-            raise WireError(f"cannot load schema validator from {_VALIDATOR_PATH}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _validator_module = module
-    return _validator_module
 
 
 def _contract_errors(
@@ -126,12 +104,9 @@ def _contract_errors(
             f"got {type(payload).__name__}"
         )
     try:
-        return _validator().validate_payload(
-            schema_stem,
-            payload,
-            definition=definition,
-            schema_dir=_SCHEMA_DIR,
-        )
+        # No repository paths here: the kernel resolves the schemas that ship
+        # inside this package (importlib.resources), so wheel installs work.
+        return contract.validate_payload(schema_stem, payload, definition)
     except WireError:
         raise
     except (OSError, RuntimeError, ValueError) as exc:
@@ -188,21 +163,9 @@ def _check_to_wire(
 ) -> Dict[str, Any]:
     if definition is None:
         _require_schema_version(schema_stem, payload)
-    # Exit check for the adapter-renders-<at> contract: hand-built plans must
-    # not smuggle a raw tag/placeholder into `body`.
-    body = payload.get("body")
-    if schema_stem == "outbound_plan" and isinstance(body, str):
-        lowered = body.lower()
-        if "<at" in lowered:
-            raise WireError(
-                "OutboundPlan.body must not contain an <at> tag; carry the target "
-                "in `at` and let the adapter render it (plan.body is tag-free)"
-            )
-        if "@_user_" in lowered:
-            raise WireError(
-                "OutboundPlan.body must not contain an @_user_N mention "
-                "placeholder; strip mention residue before building the plan"
-            )
+    # The adapter-renders-<at> rule is a contract semantic check, so it runs
+    # for from_wire() and to_wire() through the same `_contract_errors` call
+    # below (see contract.check_outbound_plan_semantics).
     errors = _contract_errors(schema_stem, payload, definition)
     _raise_contract_error(schema_stem, definition, errors)
     return payload

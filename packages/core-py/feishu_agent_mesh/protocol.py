@@ -23,11 +23,15 @@ _HANDOFF_LINE_RE = re.compile(r"^\s*\[HANDOFF:\s*([^\]]+?)\s*\]\s*$", re.IGNOREC
 
 # `[PEER_STOP]` control frame: exactly one real <at user_id="ou_..."> tag
 # followed by a single [PEER_STOP] line, sent as a plain-text message.
+#
+# Deliberately case-sensitive and anchored: the schema fixes the wire form as
+# lowercase `<at ...>` + newline + UPPERCASE `[PEER_STOP]`. `<at ...>` inner
+# text disallows `<`, so a second tag cannot hide inside the first tag's body.
 _PEER_STOP_FRAME_RE = re.compile(
-    r'^\s*<at\b[^>]*\buser_id\s*=\s*"ou_[A-Za-z0-9_-]+"[^>]*>.*?</at>'
-    r"\s*\n\s*\[PEER_STOP\]\s*$",
-    re.IGNORECASE | re.DOTALL,
+    r'^<at\b[^>]*\suser_id\s*=\s*"ou_[A-Za-z0-9_-]+"[^>]*>[^<]*</at>'
+    r"\r?\n[ \t]*\[PEER_STOP\]$"
 )
+_PEER_STOP_AT_COUNT_RE = re.compile(r"<at\b", re.IGNORECASE)
 
 
 def clean_mention_text(text: str, *, self_bot_name: str = "") -> str:
@@ -112,12 +116,21 @@ def parse_peer_stop(text: str) -> bool:
     The owner's next message clears the flag.
 
     Strictness is deliberate: a bare ``[PEER_STOP]`` line, prose that merely
-    mentions the marker, an ``@_user_N`` placeholder, or a non-``ou_`` target
-    must NOT stop the relay.
+    mentions the marker, an ``@_user_N`` placeholder, a non-``ou_`` target,
+    more than one ``<at>`` tag, or a differently-cased marker must NOT stop the
+    relay. Only the exact schema frame (lowercase ``<at ...>``, uppercase
+    ``[PEER_STOP]``) is accepted.
     """
     if not isinstance(text, str):
         return False
-    return bool(_PEER_STOP_FRAME_RE.match(text.strip()))
+    candidate = text.strip()
+    if not candidate:
+        return False
+    # Exactly one <at> tag: anchor the frame and reject any extra tag, even one
+    # hiding after the marker or before the expected one.
+    if len(_PEER_STOP_AT_COUNT_RE.findall(candidate)) != 1:
+        return False
+    return _PEER_STOP_FRAME_RE.match(candidate) is not None
 
 
 def format_relay_footer(
