@@ -1,61 +1,48 @@
 /**
- * Feishu Agent Mesh v0.1 — TypeScript Contract for DeepSeek Harness (DSH / Cordis)
+ * Feishu Agent Mesh v0.2 — TypeScript Contract for DeepSeek Harness (DSH / Cordis)
  *
- * Mirrors `protocol/schema/*.schema.json` and `packages/core-py/feishu_agent_mesh/models.py`.
- * Open for DSH-side review and refinement via PR.
+ * SINGLE SOURCE OF TRUTH: `protocol/schema/*.schema.json`.
+ * Every data shape below is re-exported from `types.generated.ts`, which is
+ * rendered by `python tools/schema/build.py`. Do not hand-edit field shapes:
+ * change the schema, regenerate, then verify with
+ * `python tools/schema/build.py --check`.
+ *
+ * Only the adapter interface and the guard-decision type stay handwritten:
+ * they describe DSH runtime behavior (event stream, submit semantics) that
+ * cannot be expressed in a data schema.
  */
 
-export type AgentRuntime = "antigravity" | "deepseek-harness" | "openclaw" | "custom";
+import type { PeerIdentity } from "./types.generated.js";
 
-export type ControlMarker = "none" | "done" | "needs_owner" | "handoff";
+export type {
+  AgentRuntime,
+  AtTarget,
+  ChatOverride,
+  ContentType,
+  ControlMarker,
+  DeliveryMode,
+  InboundGroupMessage,
+  Mention,
+  OutboundPlan,
+  PeerIdentity,
+  PeerRoster,
+  RelayState,
+  SenderType,
+  TrustLevel,
+} from "./types.generated.js";
 
-export interface PeerIdentity {
-  /** Stable cross-node logical ID (e.g. "agy-kiminai", "dsh-dafeiyu"). */
-  logicalId: string;
-  displayName: string;
-  /** Peer bot open_id strictly in THIS Feishu app's scope (never shared across apps). */
-  localOpenId: string;
-  runtime: AgentRuntime;
-  aliases: string[];
-  /** Optional peer app_id (cli_...) for Feishu app-sent event fallback matching. */
-  localAppId?: string;
-  trustedForRelay: boolean;
-}
-
-export interface PeerRoster {
-  schemaVersion: "0.1";
-  localAppId: string;
-  chatId: string;
-  peers: PeerIdentity[];
-}
-
-export interface RelayState {
-  schemaVersion: "0.1";
-  chatId: string;
-  /** Must be activated by a whitelisted human owner before peer relay can trigger. */
-  ownerActivated: boolean;
-  relayEnabled: boolean;
-  /** Hard circuit breaker cap (1..12, default 4). */
-  relayMaxTurns: number;
-  relayTurnCount: number;
-  lastSpeakerLogicalId?: string;
-  defaultPeerLogicalId?: string;
-}
-
-export interface InboundGroupMessage {
-  chatId: string;
-  messageId: string;
-  senderId: string;
-  senderType: "user" | "app" | "bot";
-  text: string;
-  mentionedSelf: boolean;
-  hasImages: boolean;
-}
-
+/**
+ * Guard verdict for an incoming group message.
+ *
+ * Handwritten because it is derived runtime state, not a wire payload.
+ */
 export interface InboundDecision {
   action: "ignore" | "emergency_stop" | "owner_turn" | "peer_turn";
   reason: string;
-  /** MUST be true for all peer_turn executions (non-negotiable security redline). */
+  /**
+   * MUST be true for every `peer_turn` (non-negotiable security redline:
+   * peer bot content is untrusted data and the turn must run read-only).
+   */
   forceReadOnly: boolean;
   allowChatMediaMount: boolean;
   allowOutboundImages: boolean;
@@ -64,35 +51,75 @@ export interface InboundDecision {
   isFinalTurn: boolean;
 }
 
-export interface OutboundPlan {
+/**
+ * Parameters for submitting one peer-triggered reasoning turn.
+ *
+ * Handwritten: this is a DSH-side runtime call, not a protocol payload.
+ */
+export interface PeerTurnParams {
+  chatId: string;
   /**
-   * "text_relay"  -> MUST send plain text with `<at user_id="...">` to trigger peer bot.
-   * "card_report" -> MUST NOT include `<at>` tag; render rich Card 2.0 to human owner.
+   * Dedicated read-only peer session. DSH MUST route peer turns to a session
+   * whose permission preset forbids file writes and command execution and
+   * denies approvals, instead of reusing the owner's writable session.
    */
-  deliveryMode: "text_relay" | "card_report";
-  body: string;
-  targetPeer?: PeerIdentity;
-  marker: ControlMarker;
-  footerReason: string;
+  sessionId: string;
+  prompt: string;
+  /** MUST be true for peer turns; the adapter MUST reject false here. */
+  forceReadOnly: boolean;
+  /** Inbound Feishu message_id, used for idempotency and footer reconciliation. */
+  messageId?: string;
+  /** Turn number observed in the sender's footer (`peer_turn=...`), if any. */
+  peerTurn?: number;
 }
 
 /**
- * Minimal adapter interface a Cordis / DSH IM plugin should implement to join the mesh.
+ * Event emitted by `MeshRelayAdapter.onTurnEvent` for a submitted peer turn.
+ *
+ * Handwritten: DSH turns are async event streams, not synchronous return
+ * values, so this cannot be generated from a data schema.
+ */
+export interface TurnEvent {
+  turnId: string;
+  type: "progress" | "final" | "error";
+  text?: string;
+}
+
+/**
+ * Minimal adapter interface a Cordis / DSH IM plugin must implement to join
+ * the mesh. Peer turns are asynchronous: submit returns immediately with ids
+ * and progress/final/error arrive through the event callback.
  */
 export interface MeshRelayAdapter {
   readonly nodeId: string;
   readonly appId: string;
 
-  /** Send plain text with real Feishu <at user_id="..."> to wake a peer bot. */
+  /**
+   * Send plain text with a real Feishu `<at user_id="...">` tag to wake a peer
+   * bot. Interactive cards do not trigger peer @ callbacks, so text is the
+   * only relay transport.
+   */
   sendPlainTextRelay(chatId: string, textWithAtTag: string): Promise<void>;
 
-  /** Send a rich streaming or static interactive card to report conclusions to the owner. */
-  sendOwnerReportCard(chatId: string, markdownBody: string, footerNote: string): Promise<void>;
+  /** Send a rich interactive card to report conclusions to the human owner. */
+  sendOwnerReportCard(
+    chatId: string,
+    markdownBody: string,
+    footerNote: string,
+  ): Promise<void>;
 
-  /** Execute one reasoning turn; when forceReadOnly=true, all mutating tools MUST be blocked. */
-  runAgentTurn(params: {
-    chatId: string;
-    prompt: string;
-    forceReadOnly: boolean;
-  }): Promise<string>;
+  /**
+   * Submit one peer-triggered turn. The adapter MUST route it to a read-only
+   * session (`params.forceReadOnly === true`) and MUST NOT auto-submit when
+   * `RelayState.autoRelayEnabled` is false.
+   */
+  submitPeerTurn(
+    params: PeerTurnParams,
+  ): Promise<{ turnId: string; messageId: string }>;
+
+  /**
+   * Register the single handler for turn events. Events may arrive after
+   * `submitPeerTurn` resolved; `final` is terminal for a turnId.
+   */
+  onTurnEvent(handler: (event: TurnEvent) => void): void;
 }

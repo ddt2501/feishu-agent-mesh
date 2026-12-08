@@ -1,16 +1,25 @@
-"""Feishu Agent Mesh — zero-dependency Python protocol reference core."""
+"""Feishu Agent Mesh — zero-dependency Python protocol reference core (v0.2)."""
 
 from .env_isolation import load_project_env, parse_dotenv_lines
 from .guard import MeshRelayGuard
 from .models import (
+    AgentRuntime,
+    AtTarget,
+    ChatOverride,
+    ContentType,
     ControlMarker,
+    DeliveryMode,
     InboundDecision,
+    InboundGroupMessage,
     InboundMessage,
+    Mention,
     OutboundPlan,
     PeerIdentity,
     PeerRoster,
     RelayPolicy,
     RelayState,
+    SenderType,
+    TrustLevel,
 )
 from .protocol import (
     clean_mention_text,
@@ -20,15 +29,24 @@ from .protocol import (
 )
 
 __all__ = [
+    "AgentRuntime",
+    "AtTarget",
+    "ChatOverride",
+    "ContentType",
     "ControlMarker",
+    "DeliveryMode",
     "InboundDecision",
+    "InboundGroupMessage",
     "InboundMessage",
+    "Mention",
     "MeshRelayGuard",
     "OutboundPlan",
     "PeerIdentity",
     "PeerRoster",
     "RelayPolicy",
     "RelayState",
+    "SenderType",
+    "TrustLevel",
     "clean_mention_text",
     "extract_card_ast_text",
     "format_text_relay_message",
