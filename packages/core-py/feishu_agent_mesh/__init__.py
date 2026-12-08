@@ -2,6 +2,10 @@
 
 from .env_isolation import load_project_env, parse_dotenv_lines
 from .guard import MeshRelayGuard
+from .migrate import (
+    migrate_v01_peer_roster,
+    migrate_v01_relay_state,
+)
 from .models import (
     AgentRuntime,
     AtTarget,
@@ -22,12 +26,17 @@ from .models import (
     TrustLevel,
 )
 from .protocol import (
+    MAX_TEXT_RELAY_CHARS,
+    ParsedRelayFooter,
+    build_peer_stop_plan,
     clean_mention_text,
     extract_card_ast_text,
+    format_peer_stop_message,
     format_relay_footer,
     format_text_relay_message,
     parse_control_markers,
     parse_peer_stop,
+    parse_relay_footer,
 )
 from .wire import (
     WireError,
@@ -45,9 +54,11 @@ __all__ = [
     "InboundDecision",
     "InboundGroupMessage",
     "InboundMessage",
+    "MAX_TEXT_RELAY_CHARS",
     "Mention",
     "MeshRelayGuard",
     "OutboundPlan",
+    "ParsedRelayFooter",
     "PeerIdentity",
     "PeerRoster",
     "RelayPolicy",
@@ -55,14 +66,19 @@ __all__ = [
     "SenderType",
     "TrustLevel",
     "WireError",
+    "build_peer_stop_plan",
     "clean_mention_text",
     "extract_card_ast_text",
+    "format_peer_stop_message",
     "format_relay_footer",
     "format_text_relay_message",
     "from_wire",
     "load_project_env",
+    "migrate_v01_peer_roster",
+    "migrate_v01_relay_state",
     "parse_control_markers",
     "parse_dotenv_lines",
     "parse_peer_stop",
+    "parse_relay_footer",
     "to_wire",
 ]

@@ -301,40 +301,58 @@ any LLM call, set `RelayState.peer_stop_received=true`, and swallow the message
 silently (no prompt, no counter increment). The flag is cleared by the owner's
 next message.
 
-## Runtime semantics not yet closed（运行时语义未闭环）
+## Runtime semantics closure (PR #4 vs host adapters)
 
-Closed on this branch:
+Closed in the `feishu_agent_mesh` reference core (PR #4 / `feat/runtime-v0.2-closure`):
 
-* the canonical turn footer (`protocol.format_relay_footer()`, one definition);
-* the `[PEER_STOP]` frame parser (`protocol.parse_peer_stop()`);
-* wire shape/type/enum/range/uniqueness validation in `to_wire()` /
-  `from_wire()` (`WireError` on every violation).
+* canonical turn footer formatting and parsing (`protocol.format_relay_footer()`,
+  `protocol.ParsedRelayFooter`, `protocol.parse_relay_footer()`) with
+  last-non-empty-line control marker enforcement and CommonMark single-line
+  backtick fence handling (`protocol.parse_control_markers()`);
+* `[PEER_STOP]` outbound rendering/planning (`protocol.format_peer_stop_message()`,
+  `protocol.build_peer_stop_plan()`) and post-dedup / pre-LLM inbound
+  interception in `MeshRelayGuard.evaluate_inbound()` (sets
+  `RelayState.peer_stop_received=True` and optionally fails closed on
+  `auto_relay_enabled` when `RelayPolicy.fail_closed_auto_relay_on_peer_stop=True`),
+  plus clearing `peer_stop_received` on the owner's next non-`/stop` message;
+* `/stop` and `/pause` emergency-stop handling generating `InboundDecision.peer_stop_plans`
+  for every chat-trusted peer;
+* `message_id` idempotency dedup (`MeshRelayGuard.is_duplicate_message()` /
+  bounded FIFO cache via `max_dedup_cache`) running before state mutations or
+  LLM turns;
+* authoritative `trust_level` classification (`MeshRelayGuard.classify_trust_level()`,
+  ignoring caller-supplied `InboundMessage.trust_level` and recording the
+  verdict on `InboundDecision.trust_level`);
+* per-chat `chat_overrides` trust & default peer resolution
+  (`PeerRoster.is_peer_trusted_in_chat()`, `default_peer_for_chat()`,
+  `single_trusted_peer(chat_id)`), honored by both `evaluate_inbound()` and
+  `plan_outbound()`;
+* `last_peer_turn` write-back and `local_turn_count` reconciliation from inbound
+  footers in `MeshRelayGuard.evaluate_inbound()`;
+* `auto_relay_enabled` hard gate in `evaluate_inbound()` and `plan_outbound()`,
+  owner-only `MeshRelayGuard.set_auto_relay_enabled(..., read_only_session_ready=...)`,
+  and `MeshRelayGuard.reset_on_restart_or_config_change()`;
+* `MAX_TEXT_RELAY_CHARS = 4000` single-message cap (never split) in
+  `MeshRelayGuard.plan_outbound()` and `extract_card_ast_text()` depth guard
+  (`MAX_CARD_WALK_DEPTH = 64`) + Feishu Card 2.0 `list` AST support
+  (`MAX_LIST_INDENT_LEVEL = 8`);
+* explicit v0.1 → v0.2 migration helpers (`migrate.migrate_v01_peer_roster()`,
+  `migrate.migrate_v01_relay_state()`); `wire.from_wire()` still strictly
+  rejects `schema_version="0.1"`.
 
-Still follow-up implementation items; consumers MUST NOT assume they are
-implemented on this branch:
+Remaining host-adapter wiring (`feishu-agy-bridge` / `dsh-im-connect`):
 
-* `message_id` dedupe: Feishu is at-least-once, so the adapter MUST drop a
-  replayed `message_id` before the guard runs; the protocol only declares the
-  key as the idempotency key;
-* authoritative `trust_level` classification: nothing in the reference core yet
-  derives `owner` / `peer_bot` / `group_member` from the roster; the caller
-  MUST set it, and peer turns stay read-only regardless;
-* per-chat `chat_overrides` trust resolution: the roster carries
-  `chat_overrides[].trusted_for_relay`, but the guard still uses the peer-level
-  `trusted_for_relay`; the per-chat override MUST win when present;
-* `/stop` sending the `[PEER_STOP]` frame: the guard pauses locally and resets
-  the counter, but does not yet render/send the frame;
-* `[PEER_STOP]` inbound interception: the parser exists, but no adapter wires
-  it before the LLM call yet, and nothing sets/clears `peer_stop_received`;
-* the owner's next message clearing `peer_stop_received`: documented contract,
-  not implemented in the reference guard;
-* writing `last_peer_turn` back into `RelayState` after parsing a peer footer
-  (the footer is emitted with the stored value, but nothing parses an inbound
-  footer yet);
-* honoring the `auto_relay_enabled` hard gate in the adapter;
-* v0.1 → v0.2 migration: `from_wire()` rejects `schema_version="0.1"` with a
-  migration hint and the rename table below; there is no automatic converter,
-  so a persisted v0.1 roster/state must be migrated field-by-field first.
+* calling `evaluate_inbound()` / `plan_outbound()` on live Feishu events and
+  persisting `RelayState` / `PeerRoster` via `to_wire()` / `from_wire()` (running
+  `migrate.py` helpers explicitly for any legacy v0.1 files);
+* dispatching `InboundDecision.peer_stop_plans` as `msg_type=text` messages via
+  `format_peer_stop_message()` and rendering `text_relay` / `card_report` plans;
+* verifying that the host's dedicated read-only peer session is ready before
+  calling `set_auto_relay_enabled(..., enabled=True, read_only_session_ready=True)`,
+  and calling `reset_on_restart_or_config_change()` on process restart or config
+  reload;
+* converting inbound `interactive` card payloads with `extract_card_ast_text()`
+  before constructing `InboundMessage`.
 
 The schemas, their `description` fields, and the fixtures are the contract those
 implementations must converge on.
