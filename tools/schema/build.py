@@ -110,11 +110,28 @@ def _doc_lines(text: str, indent: str) -> List[str]:
 
 
 def _py_docstring(text: str, indent: str) -> List[str]:
+    """Render a schema description as an exact Python docstring literal.
+
+    A raw triple-quoted string keeps a backslash sequence such as ``\\n`` or
+    ``\\+`` in the description as the two characters the schema wrote, instead
+    of letting Python turn ``\\n`` into a real newline (or warn about an
+    unknown escape). The ``repr`` fallback covers the only two shapes a raw
+    literal cannot represent exactly: an embedded triple quote and a trailing
+    backslash.
+    """
     lines = text.splitlines() or [""]
-    escaped = [line.replace('"""', '\\"\\"\\"') for line in lines]
-    if len(escaped) == 1:
-        return [f'{indent}"""{escaped[0]}"""']
-    return [f'{indent}"""'] + [f"{indent}{line}" for line in escaped] + [f'{indent}"""']
+    # Only descriptions that actually contain a backslash need the raw prefix;
+    # keeping plain descriptions as plain literals avoids noise in regenerated
+    # files that have no escape sequence at all.
+    raw = "\\" in text
+    if '"""' in text or (raw and text.endswith("\\")):
+        return [f"{indent}{text!r}"]
+    prefix = "r" if raw else ""
+    if len(lines) == 1:
+        return [f'{indent}{prefix}"""{lines[0]}"""']
+    return [f'{indent}{prefix}"""'] + [f"{indent}{line}" for line in lines] + [
+        f'{indent}"""'
+    ]
 
 
 # --------------------------------------------------------------------------- #

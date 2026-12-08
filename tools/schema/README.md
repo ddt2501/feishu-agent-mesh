@@ -120,9 +120,12 @@ any key it runs the matching schema plus the semantic checks and raises
 `to_wire()` re-validates its **own output** with the same function before
 returning it, so a hand-built plan cannot bypass the “adapter renders the tag”
 rule and a model that violates the contract fails at the wire boundary instead
-of producing an invalid payload. Both directions are covered by
-`tests/test_wire_validation.py`, including one assertion per
-`*.invalid.json` fixture.
+of producing an invalid payload. The exported leaf helpers
+(`at_target_to_wire()`, `mention_to_wire()`, `chat_override_to_wire()`, …) run
+the same `_check_to_wire()` gate, and the generic `to_wire()` dispatch also
+covers `AtTarget` / `Mention` / `ChatOverride`, so no public encoder skips
+validation. Both directions are covered by `tests/test_wire_validation.py`,
+including one assertion per `*.invalid.json` fixture.
 
 The schemas are resolved through `importlib.resources` from the **installed
 package**, so a wheel needs no repository checkout; `tests/test_packaging.py`
@@ -233,6 +236,11 @@ It is intentionally **not** a general JSON Schema implementation. If a new
 keyword is needed, add it here, add a fixture that exercises it, and document
 it in this table.
 
+`pattern` matching follows ECMA-262 `$` semantics: every unescaped `$` outside
+a character class is compiled as Python's absolute end-of-string `\Z`, so an id
+ending in a newline (`"ou_peer\n"`, `"cli_agy\n"`) is rejected instead of
+matching just before the final newline.
+
 On top of the generic subset, `peer_roster` payloads go through
 `check_peer_roster_semantics()`: `chat_overrides[].chat_id`,
 `peers[].logical_id`, and `peers[].local_open_id` must be unique and every
@@ -262,21 +270,36 @@ rendered text. No other footer wording exists in the reference core.
 
 ## `[PEER_STOP]` control frame（已定死）
 
-`[PEER_STOP]` is the owner-triggered cross-node stop frame. Its exact wire form
-is one plain-text Feishu message (`msg_type=text`, never a card):
+`[PEER_STOP]` is the owner-triggered cross-node stop frame. Its exact **outbound**
+wire form is one plain-text Feishu message (`msg_type=text`, never a card):
 
 ```text
 <at user_id="ou_...">名字</at>
 [PEER_STOP]
 ```
 
-`protocol.parse_peer_stop(text)` returns `True` only for exactly this shape: one
-real `<at user_id="ou_...">…</at>` tag (an `@_user_N` placeholder or a `cli_...`
-id does not count) followed by a single `[PEER_STOP]` line, with no extra prose.
-A bare `[PEER_STOP]` mentioned inside normal text is `False`. The receiving node
-MUST call it at the inbound layer BEFORE any LLM call, set
-`RelayState.peer_stop_received=true`, and swallow the message silently (no
-prompt, no counter increment). The flag is cleared by the owner's next message.
+`protocol.parse_peer_stop(text, mentions=None, self_open_id=None)` accepts two
+forms because Feishu rewrites the tag on the way in:
+
+1. **Raw / outbound form** — one literal lowercase
+   `<at user_id="ou_...">名字</at>` tag followed by a single uppercase
+   `[PEER_STOP]` line, no extra prose, no newline inside the tag. When
+   `self_open_id` is supplied it MUST equal the tag's `user_id`
+   (`ou_...`), so a frame addressed to Peer C cannot stop Peer B.
+2. **Feishu inbound form** — `im.message.receive_v1` delivers
+   `content.text = "@_user_N\n[PEER_STOP]"` plus a resolved `mentions[]`
+   entry. Accepted only when the last line is exactly `[PEER_STOP]`, the
+   lines before it are mention residue only, and `mentions` resolves to
+   `self_open_id` (or, with no `self_open_id`, to exactly one mention whose
+   id is `ou_...`).
+
+Everything else is `False`: a bare `[PEER_STOP]` mentioned inside normal text,
+prose before/after the marker, a differently-cased `[peer_stop]`, more than one
+`<at>` tag, an unresolved `@_user_N` with no matching mention, and a `cli_...`
+target. The receiving node MUST call this predicate at the inbound layer BEFORE
+any LLM call, set `RelayState.peer_stop_received=true`, and swallow the message
+silently (no prompt, no counter increment). The flag is cleared by the owner's
+next message.
 
 ## Runtime semantics not yet closed（运行时语义未闭环）
 

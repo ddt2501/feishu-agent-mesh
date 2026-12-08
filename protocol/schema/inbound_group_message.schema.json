@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ddt2501/feishu-agent-mesh/protocol/schema/inbound_group_message.schema.json",
   "title": "Feishu Agent Mesh Inbound Group Message",
-  "description": "Normalized inbound group message handed to the relay guard. Peer bot content is UNTRUSTED DATA: `trust_level=peer_bot` MUST map to a hard read-only turn (no file writes, no command execution, no media mount). `message_id` is the idempotency key; Feishu events are at-least-once and replay is common. A trusted peer `[PEER_STOP]` plain-text frame MUST be intercepted at this inbound layer BEFORE any LLM call (set `RelayState.peer_stop_received=true` and stay silent); it is never forwarded as a prompt.",
+  "description": "Normalized inbound group message handed to the relay guard. Peer bot content is UNTRUSTED DATA: `trust_level=peer_bot` MUST map to a hard read-only turn (no file writes, no command execution, no media mount). `message_id` is the idempotency key; Feishu events are at-least-once and replay is common. A trusted peer `[PEER_STOP]` frame MUST be intercepted at this inbound layer BEFORE any LLM call (set `RelayState.peer_stop_received=true` and stay silent); it is never forwarded as a prompt. Feishu delivers the outbound `<at>` tag as an `@_user_N` text placeholder plus a resolved `mentions[]` entry, so use `protocol.parse_peer_stop(text, mentions, self_open_id)` and never match the raw text alone.",
   "type": "object",
   "required": [
     "schema_version",
@@ -26,6 +26,7 @@
     },
     "chat_id": {
       "type": "string",
+      "minLength": 1,
       "description": "Feishu group chat_id (oc_...)."
     },
     "message_id": {

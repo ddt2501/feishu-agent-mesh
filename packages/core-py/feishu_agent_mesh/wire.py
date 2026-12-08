@@ -199,8 +199,15 @@ def _check_app_id(field_name: str, value: Any) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def at_target_to_wire(target: AtTarget) -> Dict[str, Any]:
+def _encode_at_target(target: AtTarget) -> Dict[str, Any]:
     return {"open_id": target.open_id, "display_name": target.display_name}
+
+
+def at_target_to_wire(target: AtTarget) -> Dict[str, Any]:
+    """Public helper: validate the standalone wire shape before returning it."""
+    return _check_to_wire(
+        "outbound_plan", _encode_at_target(target), "/$defs/AtTarget"
+    )
 
 
 def at_target_from_wire(payload: Mapping[str, Any]) -> AtTarget:
@@ -211,13 +218,20 @@ def at_target_from_wire(payload: Mapping[str, Any]) -> AtTarget:
     )
 
 
-def mention_to_wire(mention: Mention) -> Dict[str, Any]:
+def _encode_mention(mention: Mention) -> Dict[str, Any]:
     wire: Dict[str, Any] = {
         "open_id": mention.open_id,
         "is_bot": mention.is_bot,
     }
     _optional_str(wire, "name", mention.name)
     return wire
+
+
+def mention_to_wire(mention: Mention) -> Dict[str, Any]:
+    """Public helper: validate the standalone wire shape before returning it."""
+    return _check_to_wire(
+        "inbound_group_message", _encode_mention(mention), "/$defs/Mention"
+    )
 
 
 def mention_from_wire(payload: Mapping[str, Any]) -> Mention:
@@ -231,12 +245,19 @@ def mention_from_wire(payload: Mapping[str, Any]) -> Mention:
     )
 
 
-def chat_override_to_wire(override: ChatOverride) -> Dict[str, Any]:
+def _encode_chat_override(override: ChatOverride) -> Dict[str, Any]:
     wire: Dict[str, Any] = {"chat_id": override.chat_id}
     _optional_str(wire, "default_peer_logical_id", override.default_peer_logical_id)
     if override.trusted_for_relay is not None:
         wire["trusted_for_relay"] = override.trusted_for_relay
     return wire
+
+
+def chat_override_to_wire(override: ChatOverride) -> Dict[str, Any]:
+    """Public helper: validate the standalone wire shape before returning it."""
+    return _check_to_wire(
+        "peer_roster", _encode_chat_override(override), "/$defs/ChatOverride"
+    )
 
 
 def chat_override_from_wire(payload: Mapping[str, Any]) -> ChatOverride:
@@ -249,7 +270,7 @@ def chat_override_from_wire(payload: Mapping[str, Any]) -> ChatOverride:
     )
 
 
-def peer_identity_to_wire(peer: PeerIdentity) -> Dict[str, Any]:
+def _encode_peer_identity(peer: PeerIdentity) -> Dict[str, Any]:
     wire: Dict[str, Any] = {
         "logical_id": peer.logical_id,
         "display_name": peer.display_name,
@@ -260,14 +281,21 @@ def peer_identity_to_wire(peer: PeerIdentity) -> Dict[str, Any]:
         "trusted_for_relay": peer.trusted_for_relay,
     }
     peer_app_id = peer.peer_app_id
-    if isinstance(peer_app_id, str):
-        peer_app_id = peer_app_id.strip()
     if peer_app_id:
         # An empty string violates the ^cli_ pattern, so it must be omitted.
+        # No `.strip()`: silently trimming would hide a wire id that carries
+        # whitespace/newlines instead of rejecting it like the schema does.
         wire["peer_app_id"] = _check_app_id("PeerIdentity.peer_app_id", peer_app_id)
     if peer.aliases:
         wire["aliases"] = list(peer.aliases)
     return wire
+
+
+def peer_identity_to_wire(peer: PeerIdentity) -> Dict[str, Any]:
+    """Public helper: validate the standalone wire shape before returning it."""
+    return _check_to_wire(
+        "peer_roster", _encode_peer_identity(peer), "/$defs/PeerIdentity"
+    )
 
 
 def peer_identity_from_wire(payload: Mapping[str, Any]) -> PeerIdentity:
@@ -288,23 +316,27 @@ def peer_identity_from_wire(payload: Mapping[str, Any]) -> PeerIdentity:
 # --------------------------------------------------------------------------- #
 
 
-def peer_roster_to_wire(roster: PeerRoster) -> Dict[str, Any]:
-    self_app_id = roster.self_app_id
-    if isinstance(self_app_id, str):
-        self_app_id = self_app_id.strip()
-    self_app_id = _check_app_id("PeerRoster.self_app_id", self_app_id)
+def _encode_peer_roster(roster: PeerRoster) -> Dict[str, Any]:
+    # No `.strip()` here: a whitespace/newline-padded app_id must be rejected
+    # by the schema (P1-1), not silently normalized into a different value.
+    self_app_id = _check_app_id("PeerRoster.self_app_id", roster.self_app_id)
     peers = sorted(roster.peers.values(), key=lambda peer: peer.logical_id)
     wire: Dict[str, Any] = {
         "schema_version": str(roster.schema_version or "0.2"),
         "self_app_id": self_app_id,
-        "peers": [peer_identity_to_wire(peer) for peer in peers],
+        "peers": [_encode_peer_identity(peer) for peer in peers],
     }
     overrides = sorted(roster.chat_overrides, key=lambda item: item.chat_id)
     if overrides:
         wire["chat_overrides"] = [
-            chat_override_to_wire(override) for override in overrides
+            _encode_chat_override(override) for override in overrides
         ]
     return wire
+
+
+def peer_roster_to_wire(roster: PeerRoster) -> Dict[str, Any]:
+    """Public helper: validate the whole payload before returning it."""
+    return _check_to_wire("peer_roster", _encode_peer_roster(roster))
 
 
 def peer_roster_from_wire(payload: Mapping[str, Any]) -> PeerRoster:
@@ -329,7 +361,7 @@ def peer_roster_from_wire(payload: Mapping[str, Any]) -> PeerRoster:
 # --------------------------------------------------------------------------- #
 
 
-def relay_state_to_wire(state: RelayState) -> Dict[str, Any]:
+def _encode_relay_state(state: RelayState) -> Dict[str, Any]:
     wire: Dict[str, Any] = {
         "schema_version": str(state.schema_version or "0.2"),
         "chat_id": state.chat_id,
@@ -345,6 +377,11 @@ def relay_state_to_wire(state: RelayState) -> Dict[str, Any]:
     _optional_str(wire, "last_speaker_logical_id", state.last_speaker_logical_id)
     _optional_str(wire, "default_peer_logical_id", state.default_peer_logical_id)
     return wire
+
+
+def relay_state_to_wire(state: RelayState) -> Dict[str, Any]:
+    """Public helper: validate the whole payload before returning it."""
+    return _check_to_wire("relay_state", _encode_relay_state(state))
 
 
 def relay_state_from_wire(payload: Mapping[str, Any]) -> RelayState:
@@ -373,7 +410,7 @@ def relay_state_from_wire(payload: Mapping[str, Any]) -> RelayState:
 # --------------------------------------------------------------------------- #
 
 
-def inbound_message_to_wire(message: InboundMessage) -> Dict[str, Any]:
+def _encode_inbound_message(message: InboundMessage) -> Dict[str, Any]:
     wire: Dict[str, Any] = {
         "schema_version": str(message.schema_version or "0.2"),
         "chat_id": message.chat_id,
@@ -382,7 +419,7 @@ def inbound_message_to_wire(message: InboundMessage) -> Dict[str, Any]:
         "sender_type": _enum_value(message.sender_type),
         "content_type": _enum_value(message.content_type),
         "text": message.text,
-        "mentions": [mention_to_wire(mention) for mention in message.mentions],
+        "mentions": [_encode_mention(mention) for mention in message.mentions],
         "mentioned_self": message.mentioned_self,
         "mentioned_peers": list(message.mentioned_peers),
         "has_images": message.has_images,
@@ -392,6 +429,13 @@ def inbound_message_to_wire(message: InboundMessage) -> Dict[str, Any]:
     _optional_str(wire, "root_id", message.root_id)
     _optional_str(wire, "parent_id", message.parent_id)
     return wire
+
+
+def inbound_message_to_wire(message: InboundMessage) -> Dict[str, Any]:
+    """Public helper: validate the whole payload before returning it."""
+    return _check_to_wire(
+        "inbound_group_message", _encode_inbound_message(message)
+    )
 
 
 def inbound_message_from_wire(payload: Mapping[str, Any]) -> InboundMessage:
@@ -422,7 +466,7 @@ def inbound_message_from_wire(payload: Mapping[str, Any]) -> InboundMessage:
 # --------------------------------------------------------------------------- #
 
 
-def outbound_plan_to_wire(plan: OutboundPlan) -> Dict[str, Any]:
+def _encode_outbound_plan(plan: OutboundPlan) -> Dict[str, Any]:
     delivery_mode = _enum_value(plan.delivery_mode)
     wire: Dict[str, Any] = {
         "schema_version": str(plan.schema_version or "0.2"),
@@ -437,12 +481,17 @@ def outbound_plan_to_wire(plan: OutboundPlan) -> Dict[str, Any]:
                 "text_relay plan requires `at` so the adapter can render the "
                 "real <at user_id=...> tag"
             )
-        wire["at"] = at_target_to_wire(plan.at)
+        wire["at"] = _encode_at_target(plan.at)
     elif plan.at is not None:
         raise WireError("card_report plan must not carry `at`")
     # `target_peer` is intentionally NOT emitted: the closed outbound_plan
     # schema has additionalProperties:false and the field is not part of it.
     return wire
+
+
+def outbound_plan_to_wire(plan: OutboundPlan) -> Dict[str, Any]:
+    """Public helper: validate the whole payload before returning it."""
+    return _check_to_wire("outbound_plan", _encode_outbound_plan(plan))
 
 
 def outbound_plan_from_wire(payload: Mapping[str, Any]) -> OutboundPlan:
@@ -463,14 +512,20 @@ def outbound_plan_from_wire(payload: Mapping[str, Any]) -> OutboundPlan:
 # --------------------------------------------------------------------------- #
 
 _TO_WIRE = {
-    PeerIdentity: peer_identity_to_wire,
-    PeerRoster: peer_roster_to_wire,
-    RelayState: relay_state_to_wire,
-    InboundMessage: inbound_message_to_wire,
-    OutboundPlan: outbound_plan_to_wire,
+    AtTarget: _encode_at_target,
+    Mention: _encode_mention,
+    ChatOverride: _encode_chat_override,
+    PeerIdentity: _encode_peer_identity,
+    PeerRoster: _encode_peer_roster,
+    RelayState: _encode_relay_state,
+    InboundMessage: _encode_inbound_message,
+    OutboundPlan: _encode_outbound_plan,
 }
 
 _FROM_WIRE = {
+    AtTarget: at_target_from_wire,
+    Mention: mention_from_wire,
+    ChatOverride: chat_override_from_wire,
     PeerIdentity: peer_identity_from_wire,
     PeerRoster: peer_roster_from_wire,
     RelayState: relay_state_from_wire,
@@ -480,6 +535,9 @@ _FROM_WIRE = {
 
 # model -> (schema stem, optional $defs definition)
 _SCHEMA_TARGET = {
+    AtTarget: ("outbound_plan", "/$defs/AtTarget"),
+    Mention: ("inbound_group_message", "/$defs/Mention"),
+    ChatOverride: ("peer_roster", "/$defs/ChatOverride"),
     PeerIdentity: ("peer_roster", "/$defs/PeerIdentity"),
     PeerRoster: ("peer_roster", None),
     RelayState: ("relay_state", None),

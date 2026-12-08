@@ -137,7 +137,7 @@ export interface RelayState {
    */
   lastPeerTurn?: number | null;
   /**
-   * Set true when a trusted peer sends the `[PEER_STOP]` control frame (a plain-text message carrying a real `<at>`). The receiver MUST intercept it at the inbound layer BEFORE any LLM call, set this flag, and silently stop firing relay turns (no counter increment, no wake-up). The next owner message clears it.
+   * Set true when a trusted peer sends the `[PEER_STOP]` control frame (outbound `<at user_id="ou_...">名字</at>\n[PEER_STOP]`, or Feishu inbound `@_user_N\n[PEER_STOP]` plus `mentions[]`). The receiver MUST intercept it at the inbound layer BEFORE any LLM call, set this flag, and silently stop firing relay turns (no counter increment, no wake-up). The next owner message clears it.
    */
   peerStopReceived?: boolean;
   /**
@@ -169,7 +169,7 @@ export interface Mention {
 }
 
 /**
- * Normalized inbound group message handed to the relay guard. Peer bot content is UNTRUSTED DATA: `trust_level=peer_bot` MUST map to a hard read-only turn (no file writes, no command execution, no media mount). `message_id` is the idempotency key; Feishu events are at-least-once and replay is common. A trusted peer `[PEER_STOP]` plain-text frame MUST be intercepted at this inbound layer BEFORE any LLM call (set `RelayState.peer_stop_received=true` and stay silent); it is never forwarded as a prompt.
+ * Normalized inbound group message handed to the relay guard. Peer bot content is UNTRUSTED DATA: `trust_level=peer_bot` MUST map to a hard read-only turn (no file writes, no command execution, no media mount). `message_id` is the idempotency key; Feishu events are at-least-once and replay is common. A trusted peer `[PEER_STOP]` frame MUST be intercepted at this inbound layer BEFORE any LLM call (set `RelayState.peer_stop_received=true` and stay silent); it is never forwarded as a prompt. Feishu delivers the outbound `<at>` tag as an `@_user_N` text placeholder plus a resolved `mentions[]` entry, so use `protocol.parse_peer_stop(text, mentions, self_open_id)` and never match the raw text alone.
  */
 export interface InboundGroupMessage {
   schemaVersion: "0.2";
@@ -246,7 +246,7 @@ export interface AtTarget {
 }
 
 /**
- * Dual-mode outbound delivery plan. `text_relay` MUST send Feishu plain text (`msg_type=text`) with a real `<at user_id="...">` tag because interactive cards do not trigger peer @ callbacks; `card_report` reports to the human owner and MUST NOT contain an `<at>` tag. `[PEER_STOP]` is a separate plain-text control frame whose exact wire form is `<at user_id="ou_...">名字</at>\n[PEER_STOP]` (one `msg_type=text` message, no card, no extra prose). The receiver MUST match it with `protocol.parse_peer_stop()` at the inbound layer BEFORE any LLM call, set `RelayState.peer_stop_received=true`, swallow it silently (no prompt, no counter increment), and clear the flag on the owner's next message.
+ * Dual-mode outbound delivery plan. `text_relay` MUST send Feishu plain text (`msg_type=text`) with a real `<at user_id="...">` tag because interactive cards do not trigger peer @ callbacks; `card_report` reports to the human owner and MUST NOT contain an `<at>` tag. `[PEER_STOP]` is a separate plain-text control frame whose exact outbound wire form is `<at user_id="ou_...">名字</at>\n[PEER_STOP]` (one `msg_type=text` message, no card, no extra prose). Feishu rewrites that tag to an `@_user_N` placeholder before the receiver sees it, so the inbound form is `@_user_N\n[PEER_STOP]` plus the event's `mentions[]`; `protocol.parse_peer_stop(text, mentions=..., self_open_id=...)` accepts both forms (the inbound form needs exactly one resolved `ou_...` mention, matching `self_open_id` when supplied). The receiver MUST match it at the inbound layer BEFORE any LLM call, set `RelayState.peer_stop_received=true`, swallow it silently (no prompt, no counter increment), and clear the flag on the owner's next message.
  */
 export interface OutboundPlan {
   schemaVersion: "0.2";

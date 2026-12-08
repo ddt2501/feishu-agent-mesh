@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -629,6 +630,44 @@ class TestSchemaSingleSource(unittest.TestCase):
         self.assertIn("OutboundPlanForAdapter", ts)
         self.assertIn("sendPeerStop", ts)
         self.assertIn("cancelPeerTurn", ts)
+        # P2: the read-only security redline is a compile-time literal.
+        self.assertIn("forceReadOnly: true;", ts)
+        type_tests = (
+            REPO_ROOT / "packages/dsh-adapter-spec/type-tests.ts"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "@ts-expect-error peer turns are always read-only", type_tests
+        )
+
+    def test_generated_docstrings_are_raw_and_preserve_backslashes(self) -> None:
+        """P2: schema descriptions contain literal ``\\n`` / ``\\+`` sequences."""
+        source = (
+            REPO_ROOT
+            / "packages/core-py/feishu_agent_mesh/models_generated.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('r"""Dual-mode outbound delivery plan.', source)
+        # The schema's two-character `\n` stays escaped in the .py source.
+        self.assertIn(r"\n[PEER_STOP]", source)
+        self.assertIn(r"@_user_N\n[PEER_STOP]", source)
+
+        # Importing the generated module must not raise SyntaxWarning for an
+        # unknown escape; `-W error` makes that a hard failure.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-W",
+                "error::SyntaxWarning",
+                "-c",
+                "import feishu_agent_mesh.models_generated",
+            ],
+            cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "packages/core-py")},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            result.returncode, 0, msg=result.stdout + result.stderr
+        )
 
 
 class RelayPlanFactory:

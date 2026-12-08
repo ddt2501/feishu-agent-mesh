@@ -109,8 +109,8 @@ export interface PeerTurnParams {
    */
   sessionId: string;
   prompt: string;
-  /** MUST be true for peer turns; the adapter MUST reject false here. */
-  forceReadOnly: boolean;
+  /** MUST be the literal `true` for peer turns (compile-time security redline). */
+  forceReadOnly: true;
   /** Inbound Feishu message_id, used for idempotency and footer reconciliation. */
   messageId?: string;
   /** Turn number observed in the sender's footer (`peer_turn=...`), if any. */

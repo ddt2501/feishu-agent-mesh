@@ -21,6 +21,7 @@
     },
     "chat_id": {
       "type": "string",
+      "minLength": 1,
       "description": "Feishu group chat_id (oc_...)."
     },
     "owner_activated": {
@@ -55,7 +56,7 @@
     "peer_stop_received": {
       "type": "boolean",
       "default": false,
-      "description": "Set true when a trusted peer sends the `[PEER_STOP]` control frame (a plain-text message carrying a real `<at>`). The receiver MUST intercept it at the inbound layer BEFORE any LLM call, set this flag, and silently stop firing relay turns (no counter increment, no wake-up). The next owner message clears it."
+      "description": "Set true when a trusted peer sends the `[PEER_STOP]` control frame (outbound `<at user_id=\"ou_...\">名字</at>\\n[PEER_STOP]`, or Feishu inbound `@_user_N\\n[PEER_STOP]` plus `mentions[]`). The receiver MUST intercept it at the inbound layer BEFORE any LLM call, set this flag, and silently stop firing relay turns (no counter increment, no wake-up). The next owner message clears it."
     },
     "last_speaker_logical_id": {
       "type": "string",

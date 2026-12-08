@@ -28,15 +28,24 @@ from feishu_agent_mesh import (  # noqa: E402
     AtTarget,
     ChatOverride,
     InboundMessage,
+    Mention,
+    MeshRelayGuard,
     OutboundPlan,
     PeerIdentity,
     PeerRoster,
+    RelayPolicy,
     RelayState,
     WireError,
+    clean_mention_text,
     from_wire,
     parse_peer_stop,
     to_wire,
 )
+from feishu_agent_mesh import contract, protocol, wire as wire_module  # noqa: E402
+from feishu_agent_mesh.models_generated import (  # noqa: E402
+    ChatOverride as GeneratedChatOverride,
+)
+from feishu_agent_mesh.models_generated import Mention as GeneratedMention  # noqa: E402
 from feishu_agent_mesh.wire import at_target_from_wire  # noqa: E402
 
 
@@ -75,6 +84,30 @@ def _fixture(stem: str, kind: str = "valid") -> dict:
 
 def _copy(payload: dict) -> dict:
     return json.loads(json.dumps(payload))
+
+
+def _make_guard_env():
+    """Reference guard + one trusted peer, wired the way an adapter would."""
+    policy = RelayPolicy(
+        self_logical_id="agy-kiminai",
+        self_display_name="基米奈",
+        self_app_id="cli_agy_node",
+        self_open_id="ou_agy_self",
+        owner_open_ids=("ou_owner_agy_scope",),
+        default_max_turns=4,
+    )
+    roster = PeerRoster(self_app_id="cli_agy_node", chat_id="oc_group_demo")
+    peer = PeerIdentity(
+        logical_id="dsh-dafeiyu",
+        display_name="大肥鱼",
+        local_open_id="ou_dsh_seen_by_agy",
+        runtime="deepseek-harness",
+        peer_app_id="cli_dsh_node",
+    )
+    roster.register(peer)
+    state = RelayState(chat_id="oc_group_demo", relay_max_turns=4)
+    state.owner_activated = True
+    return MeshRelayGuard(policy), state, roster, peer
 
 
 class TestFromWireIsStrict(unittest.TestCase):
@@ -596,14 +629,461 @@ class TestModelConstructorGuards(unittest.TestCase):
         self.assertEqual(state.to_wire()["local_turn_count"], 12)
 
 
+class TestSchemaPatternsRejectTrailingNewline(unittest.TestCase):
+    """P1-1: `$` is ECMA-262 end-of-string, not "before a final newline".
+
+    Python's `re.search("^ou_[A-Za-z0-9_-]+$", "ou_peer\\n")` matched, so a
+    newline rode into `open_id` / `app_id` / `logical_id`. All three validation
+    entry points (from_wire, to_wire, validate) must reject it.
+    """
+
+    def test_from_wire_rejects_trailing_newline(self) -> None:
+        roster = _copy(_fixture("peer_roster"))
+        for field, value in (
+            ("logical_id", "dsh-a\n"),
+            ("local_open_id", "ou_peer\n"),
+            ("peer_app_id", "cli_agy\n"),
+        ):
+            payload = _copy(roster)
+            payload["peers"][0][field] = value
+            with self.subTest(field=field):
+                with self.assertRaises(WireError) as ctx:
+                    from_wire(PeerRoster, payload)
+                self.assertIn("pattern", str(ctx.exception))
+
+        payload = _copy(roster)
+        payload["self_app_id"] = "cli_agy\n"
+        with self.assertRaises(WireError):
+            from_wire(PeerRoster, payload)
+
+        plan = _copy(_fixture("outbound_plan"))
+        plan["at"]["open_id"] = "ou_peer\n"
+        with self.assertRaises(WireError):
+            from_wire(OutboundPlan, plan)
+
+    def test_to_wire_rejects_trailing_newline(self) -> None:
+        cases = [
+            PeerIdentity(
+                logical_id="dsh-a\n",
+                display_name="Peer",
+                local_open_id="ou_peer",
+            ),
+            PeerIdentity(
+                logical_id="dsh-a",
+                display_name="Peer",
+                local_open_id="ou_peer\n",
+            ),
+            PeerRoster(self_app_id="cli_agy\n"),
+        ]
+        for model in cases:
+            with self.subTest(model=type(model).__name__):
+                with self.assertRaises(WireError):
+                    model.to_wire()
+
+        plan = OutboundPlan(
+            delivery_mode="text_relay",
+            body="hello",
+            at=AtTarget(open_id="ou_peer\n", display_name="Peer"),
+            footer="",
+        )
+        with self.assertRaises(WireError):
+            plan.to_wire()
+
+    def test_validate_rejects_trailing_newline(self) -> None:
+        roster = _copy(_fixture("peer_roster"))
+        payloads = []
+        for field, value in (
+            ("logical_id", "dsh-a\n"),
+            ("local_open_id", "ou_peer\n"),
+            ("peer_app_id", "cli_agy\n"),
+        ):
+            payload = _copy(roster)
+            payload["peers"][0][field] = value
+            payloads.append(payload)
+        payload = _copy(roster)
+        payload["self_app_id"] = "cli_agy\n"
+        payloads.append(payload)
+
+        registry = VALIDATE.get_registry(SCHEMA_DIR)
+        for payload in payloads:
+            errors = VALIDATE.validate(
+                payload,
+                registry.schemas["peer_roster"],
+                registry,
+                "peer_roster",
+            )
+            self.assertTrue(errors)
+            self.assertIn("pattern", "\n".join(errors))
+            self.assertTrue(VALIDATE.validate_payload("peer_roster", payload))
+
+        plan = _copy(_fixture("outbound_plan"))
+        plan["at"]["open_id"] = "ou_peer\n"
+        self.assertTrue(VALIDATE.validate_payload("outbound_plan", plan))
+
+        # Sanity: the translated pattern still accepts the real value and keeps
+        # `$` inside a character class literal (only the anchor is rewritten).
+        self.assertEqual(
+            VALIDATE.validate_payload("outbound_plan", _fixture("outbound_plan")),
+            [],
+        )
+        self.assertTrue(contract._schema_pattern_matches(r"^x[$y]+$", "x$y"))
+        self.assertFalse(contract._schema_pattern_matches(r"^x[$y]+$", "x$y\n"))
+
+
+class TestChatIdRequiresAValue(unittest.TestCase):
+    """P2: an empty chat_id is a routing bug, not a valid wire value."""
+
+    def test_empty_chat_id_is_rejected_by_from_wire(self) -> None:
+        relay = _copy(_fixture("relay_state"))
+        relay["chat_id"] = ""
+        with self.assertRaises(WireError) as ctx:
+            from_wire(RelayState, relay)
+        self.assertIn("minLength", str(ctx.exception))
+
+        inbound = _copy(_fixture("inbound_group_message"))
+        inbound["chat_id"] = ""
+        with self.assertRaises(WireError) as ctx:
+            from_wire(InboundMessage, inbound)
+        self.assertIn("minLength", str(ctx.exception))
+
+        roster = _copy(_fixture("peer_roster"))
+        roster["chat_overrides"][0]["chat_id"] = ""
+        with self.assertRaises(WireError) as ctx:
+            from_wire(PeerRoster, roster)
+        self.assertIn("minLength", str(ctx.exception))
+
+    def test_empty_chat_id_is_rejected_by_to_wire(self) -> None:
+        with self.assertRaises(WireError):
+            RelayState(chat_id="").to_wire()
+        with self.assertRaises(WireError):
+            InboundMessage("", "om_1", "ou_peer", "app", "hi", True).to_wire()
+        with self.assertRaises(WireError):
+            PeerRoster(
+                self_app_id="cli_agy_node",
+                chat_overrides=[ChatOverride(chat_id="")],
+            ).to_wire()
+
+
+class TestMentionCleaningMatchesBodyContract(unittest.TestCase):
+    """P1-2: the cleaner must satisfy exactly the checker that follows it."""
+
+    RESIDUES = (
+        '收到。<at user_id="ou_stale">旧残留</at> 请补充。',
+        '收到。<at user_id="ou_stale">旧残留 请补充。',
+        "收到 <at/> 和 <at> 继续",
+        "收到 @_USER_1 继续",
+        "收到 @_user_ 继续",
+        '收到 @_USER_1 <at user_id="ou_x">X</at> @_user_2 继续',
+    )
+
+    def test_cleaner_strips_every_checker_rejected_residue(self) -> None:
+        for raw in self.RESIDUES:
+            with self.subTest(raw=raw):
+                cleaned = clean_mention_text(raw)
+                self.assertNotIn("<at", cleaned.lower())
+                self.assertNotIn("@_user_", cleaned.lower())
+                wire = {"body": cleaned}
+                self.assertEqual(contract.check_outbound_plan_semantics(wire), [])
+                self.assertTrue(cleaned.strip())
+
+    def test_guard_plans_with_residue_serialize_and_are_clean(self) -> None:
+        guard, state, roster, peer = _make_guard_env()
+        for raw in self.RESIDUES:
+            with self.subTest(raw=raw):
+                plan = guard.plan_outbound(
+                    raw,
+                    state,
+                    roster,
+                    incoming_peer=peer,
+                    turn_index=1,
+                    message_id="om_p1_2",
+                )
+                self.assertEqual(plan.delivery_mode, "text_relay")
+                self.assertNotIn("<at", plan.body.lower())
+                self.assertNotIn("@_user_", plan.body.lower())
+                wire = plan.to_wire()
+                self.assertNotIn("<at", wire["body"].lower())
+                self.assertNotIn("@_user_", wire["body"].lower())
+                self.assertEqual(
+                    VALIDATE.validate_payload("outbound_plan", wire), []
+                )
+
+    def test_wire_with_residue_is_rejected_in_both_directions(self) -> None:
+        plan = _fixture("outbound_plan")
+        leaking = self.RESIDUES + (
+            '<at user_id="ou_peer">Peer</at>',
+            "hello @_USER_1 world",
+            "hello @_user_ world",
+            'unclosed <at user_id="ou_peer"> rest',
+        )
+        for body in leaking:
+            payload = _copy(plan)
+            payload["body"] = body
+            with self.subTest(body=body):
+                with self.assertRaises(WireError) as ctx:
+                    from_wire(OutboundPlan, payload)
+                self.assertIn("body", str(ctx.exception))
+                with self.assertRaises(WireError):
+                    OutboundPlan(
+                        delivery_mode="text_relay",
+                        body=body,
+                        at=AtTarget("ou_peer", "Peer"),
+                        footer="",
+                    ).to_wire()
+
+    def test_contract_patterns_are_public_single_source(self) -> None:
+        self.assertEqual(contract.AT_TAG_PATTERN, r"<at\b")
+        self.assertEqual(
+            contract.USER_PLACEHOLDER_PATTERN, r"@_user_\d*(?![A-Za-z0-9_])"
+        )
+        # `protocol.clean_mention_text` imports the same strings instead of
+        # declaring a divergent local copy.
+        self.assertEqual(
+            protocol.AT_TAG_PATTERN, contract.AT_TAG_PATTERN
+        )
+        self.assertEqual(
+            protocol.USER_PLACEHOLDER_PATTERN,
+            contract.USER_PLACEHOLDER_PATTERN,
+        )
+
+
+class TestPublicToWireHelpersValidate(unittest.TestCase):
+    """P1-3: `wire.__all__` helpers must not bypass `_check_to_wire()`."""
+
+    def _invalid_calls(self):
+        state = RelayState(chat_id="oc_group_demo", relay_max_turns=4)
+        state.relay_max_turns = 99
+        return (
+            (
+                "at_target_to_wire",
+                lambda: wire_module.at_target_to_wire(
+                    AtTarget("not_an_open_id", "Peer")
+                ),
+            ),
+            (
+                "mention_to_wire",
+                lambda: wire_module.mention_to_wire(
+                    GeneratedMention(open_id="ou_peer", is_bot="false")
+                ),
+            ),
+            (
+                "chat_override_to_wire",
+                lambda: wire_module.chat_override_to_wire(
+                    GeneratedChatOverride(
+                        chat_id="oc_group_demo", trusted_for_relay="false"
+                    )
+                ),
+            ),
+            (
+                "peer_identity_to_wire",
+                lambda: wire_module.peer_identity_to_wire(
+                    PeerIdentity(
+                        logical_id="BAD ID",
+                        display_name="Peer",
+                        local_open_id="ou_peer",
+                    )
+                ),
+            ),
+            (
+                "peer_roster_to_wire",
+                lambda: wire_module.peer_roster_to_wire(
+                    PeerRoster(self_app_id="not-an-app-id")
+                ),
+            ),
+            (
+                "relay_state_to_wire",
+                lambda: wire_module.relay_state_to_wire(state),
+            ),
+            (
+                "inbound_message_to_wire",
+                lambda: wire_module.inbound_message_to_wire(
+                    InboundMessage(
+                        "oc_group_demo",
+                        "om_1",
+                        "ou_peer",
+                        "app",
+                        "hi",
+                        True,
+                        trust_level="stranger",
+                    )
+                ),
+            ),
+            (
+                "outbound_plan_to_wire",
+                lambda: wire_module.outbound_plan_to_wire(
+                    OutboundPlan(
+                        delivery_mode="text_relay",
+                        body='<at user_id="ou_peer">Peer</at>',
+                        at=AtTarget("ou_peer", "Peer"),
+                        footer="",
+                    )
+                ),
+            ),
+        )
+
+    def test_every_public_helper_rejects_invalid_input(self) -> None:
+        for name, call in self._invalid_calls():
+            with self.subTest(helper=name):
+                with self.assertRaises(WireError):
+                    call()
+
+    def test_public_helpers_run_the_schema_version_gate(self) -> None:
+        """`outbound_plan_to_wire()` must not bypass the v0.1 migration guard."""
+        plan = OutboundPlan(
+            delivery_mode="card_report",
+            body="hello",
+            footer="",
+            schema_version="0.1",
+        )
+        with self.assertRaises(WireError) as ctx:
+            wire_module.outbound_plan_to_wire(plan)
+        self.assertIn("migrat", str(ctx.exception).lower())
+
+        roster = PeerRoster(self_app_id="cli_agy_node", schema_version="0.1")
+        with self.assertRaises(WireError) as ctx:
+            wire_module.peer_roster_to_wire(roster)
+        self.assertIn("migrat", str(ctx.exception).lower())
+
+    def test_every_public_helper_matches_generic_to_wire(self) -> None:
+        peer = PeerIdentity(
+            logical_id="dsh-dafeiyu",
+            display_name="大肥鱼",
+            local_open_id="ou_dsh_seen_by_agy",
+            peer_app_id="cli_dsh_node",
+        )
+        roster = PeerRoster(self_app_id="cli_agy_node", peers=[peer])
+        state = RelayState(chat_id="oc_group_demo", relay_max_turns=4)
+        message = InboundMessage(
+            "oc_group_demo", "om_1", "ou_peer", "app", "hi", True
+        )
+        plan = OutboundPlan(
+            delivery_mode="text_relay",
+            body="hello",
+            at=AtTarget("ou_peer", "Peer"),
+            footer="",
+        )
+        target = AtTarget("ou_peer", "Peer")
+        mention = Mention("ou_peer", True)
+        override = ChatOverride(chat_id="oc_group_demo")
+        for model, helper in (
+            (target, wire_module.at_target_to_wire),
+            (mention, wire_module.mention_to_wire),
+            (override, wire_module.chat_override_to_wire),
+            (peer, wire_module.peer_identity_to_wire),
+            (roster, wire_module.peer_roster_to_wire),
+            (state, wire_module.relay_state_to_wire),
+            (message, wire_module.inbound_message_to_wire),
+            (plan, wire_module.outbound_plan_to_wire),
+        ):
+            with self.subTest(helper=helper.__name__):
+                self.assertEqual(helper(model), to_wire(model))
+
+    def test_generic_dispatch_covers_leaf_models(self) -> None:
+        for model in (
+            AtTarget("not_an_open_id", "Peer"),
+            GeneratedMention(open_id="ou_peer", is_bot="false"),
+            GeneratedChatOverride(
+                chat_id="oc_group_demo", trusted_for_relay="false"
+            ),
+        ):
+            with self.subTest(model=type(model).__name__):
+                with self.assertRaises(WireError):
+                    to_wire(model)
+
+
+
 class TestPeerStopFrame(unittest.TestCase):
     FRAME = '<at user_id="ou_dsh_seen_by_agy">大肥鱼</at>\n[PEER_STOP]'
+    SELF_OPEN_ID = "ou_dsh_seen_by_agy"
 
     def test_well_formed_frame_parses(self) -> None:
         self.assertTrue(parse_peer_stop(self.FRAME))
         self.assertTrue(parse_peer_stop(self.FRAME + "\n"))
         self.assertTrue(parse_peer_stop(self.FRAME.replace("\n", "\r\n")))
         self.assertTrue(parse_peer_stop("  " + self.FRAME + "  "))
+        self.assertTrue(
+            parse_peer_stop(self.FRAME, self_open_id=self.SELF_OPEN_ID)
+        )
+
+    def test_frame_must_target_self_open_id(self) -> None:
+        self.assertFalse(
+            parse_peer_stop(self.FRAME, self_open_id="ou_someone_else")
+        )
+        # The mention form is checked against `self_open_id` too.
+        self.assertFalse(
+            parse_peer_stop(
+                "@_user_1\n[PEER_STOP]",
+                [{"open_id": "ou_someone_else", "is_bot": True}],
+                self.SELF_OPEN_ID,
+            )
+        )
+
+    def test_feishu_inbound_form_with_mentions_parses(self) -> None:
+        inbound = "@_user_1\n[PEER_STOP]"
+        # 1. Normalized Mention object.
+        self.assertTrue(
+            parse_peer_stop(
+                inbound, [Mention(self.SELF_OPEN_ID, True)], self.SELF_OPEN_ID
+            )
+        )
+        # 2. Mapping plus the resolved id.
+        self.assertTrue(
+            parse_peer_stop(
+                inbound,
+                [{"open_id": self.SELF_OPEN_ID, "is_bot": True, "name": "大肥鱼"}],
+                self.SELF_OPEN_ID,
+            )
+        )
+        # 3. Raw Feishu mention item (`id.open_id`).
+        self.assertTrue(
+            parse_peer_stop(
+                "\n[PEER_STOP]",
+                [{"id": {"open_id": self.SELF_OPEN_ID}, "name": "大肥鱼"}],
+                self.SELF_OPEN_ID,
+            )
+        )
+        # 4. No self_open_id: exactly one resolved `ou_...` mention is enough.
+        self.assertTrue(
+            parse_peer_stop(inbound, [{"open_id": self.SELF_OPEN_ID}])
+        )
+        # 5. Real inbound text often starts with a newline / has spaces.
+        self.assertTrue(
+            parse_peer_stop(
+                " \n@_user_1\n[PEER_STOP]\n",
+                [{"open_id": self.SELF_OPEN_ID}],
+                self.SELF_OPEN_ID,
+            )
+        )
+
+    def test_inbound_form_requires_a_resolved_matching_mention(self) -> None:
+        inbound = "@_user_1\n[PEER_STOP]"
+        rejected = (
+            # No mentions at all: a bare placeholder is not a control frame.
+            (inbound, None, None),
+            (inbound, None, self.SELF_OPEN_ID),
+            # Wrong person.
+            (inbound, [{"open_id": "ou_other"}], self.SELF_OPEN_ID),
+            # Two mentions without self_open_id is ambiguous.
+            (inbound, [{"open_id": "ou_a"}, {"open_id": "ou_b"}], None),
+            # A cli_... target never authorizes a peer stop.
+            (inbound, [{"open_id": "cli_agy_node"}], None),
+            (inbound, [{"open_id": "cli_agy_node"}], "cli_agy_node"),
+            # Prose before the marker is not mention residue.
+            ("前面的说明\n[PEER_STOP]", [{"open_id": self.SELF_OPEN_ID}], None),
+            # A line after the marker is not a frame.
+            (
+                "@_user_1\n[PEER_STOP]\n还有话",
+                [{"open_id": self.SELF_OPEN_ID}],
+                self.SELF_OPEN_ID,
+            ),
+            # Marker case is part of the wire contract.
+            ("@_user_1\n[peer_stop]", [{"open_id": self.SELF_OPEN_ID}], None),
+        )
+        for text, mentions, self_open_id in rejected:
+            with self.subTest(text=text, mentions=mentions):
+                self.assertFalse(
+                    parse_peer_stop(text, mentions, self_open_id)
+                )
 
     def test_marker_alone_or_in_prose_does_not_stop(self) -> None:
         rejected = [
@@ -630,12 +1110,27 @@ class TestPeerStopFrame(unittest.TestCase):
         for text in rejected:
             with self.subTest(text=text):
                 self.assertFalse(parse_peer_stop(text))
+        # Even with a matching mention, a second/forged tag is never accepted
+        # through the inbound fallback.
+        self.assertFalse(
+            parse_peer_stop(
+                '<at user_id="ou_a">A</at>\n<at user_id="ou_b">B</at>\n[PEER_STOP]',
+                [{"open_id": "ou_a"}],
+            )
+        )
 
-    def test_frame_is_case_sensitive_per_schema(self) -> None:
+    def test_frame_is_case_sensitive_and_single_line(self) -> None:
         rejected = [
             '<at user_id="ou_peer">X</at>\n[peer_stop]',
             '<at user_id="ou_peer">X</at>\n[Peer_Stop]',
             '<AT user_id="ou_peer">X</AT>\n[PEER_STOP]',
+            # The tag body / attributes may not carry a newline.
+            '<at user_id="ou_peer">X\nY</at>\n[PEER_STOP]',
+            '<at\nuser_id="ou_peer">X</at>\n[PEER_STOP]',
+            # Extra attributes are not the pinned wire form.
+            '<at user_id="ou_peer" extra="x">X</at>\n[PEER_STOP]',
+            # An empty display name is not a rendered <at> tag.
+            '<at user_id="ou_peer"></at>\n[PEER_STOP]',
         ]
         for text in rejected:
             with self.subTest(text=text):
@@ -655,6 +1150,17 @@ class TestPeerStopFrame(unittest.TestCase):
         )
         self.assertIn("parse_peer_stop", description)
         self.assertIn("before any llm call", description.lower())
+        # The inbound Feishu form is documented too (P1-4).
+        self.assertIn("@_user_N", description)
+        self.assertIn("mentions", description)
+        self.assertIn("self_open_id", description)
+
+        relay = json.loads(
+            (SCHEMA_DIR / "relay_state.schema.json").read_text(encoding="utf-8")
+        )
+        stop_description = relay["properties"]["peer_stop_received"]["description"]
+        self.assertIn("@_user_N", stop_description)
+        self.assertIn("mentions", stop_description)
 
 
 class TestReusableValidator(unittest.TestCase):

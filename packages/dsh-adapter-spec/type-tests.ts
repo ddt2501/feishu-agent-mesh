@@ -13,10 +13,18 @@ import type {
   CardReportPlan,
   MeshRelayAdapter,
   PeerStopPlan,
+  PeerTurnParams,
   TextRelayPlan,
 } from "./types.js";
 
 declare const adapter: MeshRelayAdapter;
+
+declare let peerTurnParams: PeerTurnParams;
+
+// @ts-expect-error peer turns are always read-only: forceReadOnly is the literal true
+peerTurnParams.forceReadOnly = false;
+
+void peerTurnParams;
 
 declare const textRelayPlan: TextRelayPlan;
 declare const cardReportPlan: CardReportPlan;

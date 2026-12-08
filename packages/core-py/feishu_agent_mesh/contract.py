@@ -174,6 +174,61 @@ def _path_index(path: str, index: int) -> str:
     return f"{path}[{index}]"
 
 
+def _ecma_pattern_to_python(pattern: str) -> str:
+    """Rewrite ECMA-262 ``$`` anchors to Python's absolute end-of-string ``\\Z``.
+
+    JSON Schema validates ``pattern`` with ECMA-262 semantics, where ``$``
+    matches only the very end of the string. Python's ``re`` also matches just
+    before a trailing newline, so the old ``re.search("^ou_[A-Za-z0-9_-]+$",
+    "ou_peer\\n")`` returned a match and let a newline ride into an outbound
+    ``<at user_id="ou_peer\\n">`` tag. Only unescaped ``$`` outside a character
+    class is rewritten; every other construct is left untouched, so unanchored
+    schema patterns keep their JSON Schema substring semantics.
+    """
+    out: List[str] = []
+    index = 0
+    in_class = False
+    class_first = False
+    class_negated = False
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\" and index + 1 < len(pattern):
+            out.append(pattern[index : index + 2])
+            index += 2
+            if in_class:
+                class_first = False
+            continue
+        if in_class:
+            out.append(char)
+            if class_first:
+                if char == "^" and not class_negated:
+                    # `[^` negation marker; the first literal still follows.
+                    class_negated = True
+                else:
+                    # A leading `]` is a literal, not the class terminator.
+                    class_first = False
+            elif char == "]":
+                in_class = False
+            index += 1
+            continue
+        if char == "[":
+            in_class = True
+            class_first = True
+            class_negated = False
+            out.append(char)
+        elif char == "$":
+            out.append("\\Z")
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _schema_pattern_matches(pattern: str, instance: str) -> bool:
+    """Apply a JSON Schema ``pattern`` with ECMA-262 end-of-string semantics."""
+    return re.compile(_ecma_pattern_to_python(pattern)).search(instance) is not None
+
+
 def is_valid(
     instance: Any,
     schema: Any,
@@ -250,10 +305,11 @@ def validate(
                 f"{path}: string longer than maxLength {schema['maxLength']}"
             )
         if "pattern" in schema:
+            pattern = str(schema["pattern"])
             try:
-                if re.search(str(schema["pattern"]), instance) is None:
+                if not _schema_pattern_matches(pattern, instance):
                     errors.append(
-                        f"{path}: string does not match pattern {schema['pattern']!r}"
+                        f"{path}: string does not match pattern {pattern!r}"
                     )
             except re.error as exc:
                 errors.append(f"{path}: invalid schema pattern: {exc}")
@@ -431,10 +487,21 @@ def check_relay_state_semantics(instance: Any) -> List[str]:
 
 # A real Feishu <at> tag starts with "<at" followed by an attribute/space/`>`;
 # `\b` keeps literal text such as "<attachment>" from being rejected.
-_AT_TAG_RE = re.compile(r"<at\b", re.IGNORECASE)
+#
+# These two pattern strings are the SINGLE source of truth for mention residue:
+# `check_outbound_plan_semantics()` (below) rejects them and
+# `protocol.clean_mention_text()` imports the very same strings to strip them.
+# They used to be duplicated with different flags/shapes, so the cleaner left
+# `@_USER_1` / bare `@_user_` / an unclosed `<at>` in a guard plan body while
+# the checker rejected it and `.to_wire()` raised WireError on a legal plan.
+AT_TAG_PATTERN = r"<at\b"
 # Mention placeholders are `@_user_<digits>` (or a bare `@_user_`). The
-# lookahead is the word boundary that keeps `@_user_name` prose intact.
-_MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d*(?![A-Za-z0-9_])", re.IGNORECASE)
+# lookahead is the word boundary that keeps `@_user_name` prose intact; the
+# checker and cleaner both apply re.IGNORECASE, so `@_USER_1` is residue too.
+USER_PLACEHOLDER_PATTERN = r"@_user_\d*(?![A-Za-z0-9_])"
+
+_AT_TAG_RE = re.compile(AT_TAG_PATTERN, re.IGNORECASE)
+_USER_PLACEHOLDER_RE = re.compile(USER_PLACEHOLDER_PATTERN, re.IGNORECASE)
 
 
 def check_outbound_plan_semantics(instance: Any) -> List[str]:
@@ -456,7 +523,7 @@ def check_outbound_plan_semantics(instance: Any) -> List[str]:
             "$.body: must not contain an <at> tag; carry the target in `at` "
             "and let the adapter render it (body is tag-free)"
         )
-    if _MENTION_PLACEHOLDER_RE.search(body):
+    if _USER_PLACEHOLDER_RE.search(body):
         errors.append(
             "$.body: must not contain an @_user_N mention placeholder; "
             "strip mention residue before building the plan"

@@ -9,38 +9,61 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, List, Optional, Tuple
+from typing import Any, Iterable, List, Mapping, Optional, Tuple
 
+from .contract import AT_TAG_PATTERN, USER_PLACEHOLDER_PATTERN
 from .models import ControlMarker, PeerIdentity
 
 
-_AT_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
-_AT_XML_TAG_RE = re.compile(r"<at\b[^>]*>.*?</at>\s*", re.IGNORECASE | re.DOTALL)
+# Cleaners are DERIVED from the contract's single-source patterns: the checker
+# (`contract.check_outbound_plan_semantics`) and the cleaner (`clean_mention_text`)
+# can never disagree about what counts as mention residue again.
+_AT_TAG_CLOSED_RE = re.compile(
+    AT_TAG_PATTERN + r"[^>]*>.*?</at>\s*", re.IGNORECASE | re.DOTALL
+)
+# Residual/unclosed `<at ...>` (including bare `<at>` / `<at/>`) after the
+# closed-tag pass above: consume to the next `>` (or end of line) so the tag
+# itself is removed without swallowing the following prose.
+_AT_TAG_RESIDUAL_RE = re.compile(AT_TAG_PATTERN + r"[^>\n]*>?\s*", re.IGNORECASE)
+_USER_PLACEHOLDER_RE = re.compile(
+    USER_PLACEHOLDER_PATTERN + r"\s*", re.IGNORECASE
+)
 
-_DONE_LINE_RE = re.compile(r"^\s*\[DONE\]\s*$", re.IGNORECASE)
-_NEEDS_OWNER_LINE_RE = re.compile(r"^\s*\[NEEDS_OWNER\]\s*$", re.IGNORECASE)
-_HANDOFF_LINE_RE = re.compile(r"^\s*\[HANDOFF:\s*([^\]]+?)\s*\]\s*$", re.IGNORECASE)
+_DONE_LINE_RE = re.compile(r"\A\s*\[DONE\]\s*\Z", re.IGNORECASE)
+_NEEDS_OWNER_LINE_RE = re.compile(r"\A\s*\[NEEDS_OWNER\]\s*\Z", re.IGNORECASE)
+_HANDOFF_LINE_RE = re.compile(
+    r"\A\s*\[HANDOFF:\s*([^\]]+?)\s*\]\s*\Z", re.IGNORECASE
+)
 
-# `[PEER_STOP]` control frame: exactly one real <at user_id="ou_..."> tag
-# followed by a single [PEER_STOP] line, sent as a plain-text message.
+# `[PEER_STOP]` control frame, OUTBOUND form: exactly one literal
+# <at user_id="ou_...">名字</at> tag followed by a single [PEER_STOP] line, sent
+# as plain text.
 #
 # Deliberately case-sensitive and anchored: the schema fixes the wire form as
-# lowercase `<at ...>` + newline + UPPERCASE `[PEER_STOP]`. `<at ...>` inner
-# text disallows `<`, so a second tag cannot hide inside the first tag's body.
+# lowercase `<at ...>` + newline + UPPERCASE `[PEER_STOP]`. The attributes and
+# the tag body may not contain a newline, so a second tag cannot hide inside the
+# first tag's body/attributes.
 _PEER_STOP_FRAME_RE = re.compile(
-    r'^<at\b[^>]*\suser_id\s*=\s*"ou_[A-Za-z0-9_-]+"[^>]*>[^<]*</at>'
-    r"\r?\n[ \t]*\[PEER_STOP\]$"
+    r'\A<at[ \t]+user_id="(ou_[A-Za-z0-9_-]+)">[^<\r\n]+</at>'
+    r"\n[ \t]*\[PEER_STOP\]\Z"
 )
-_PEER_STOP_AT_COUNT_RE = re.compile(r"<at\b", re.IGNORECASE)
+_PEER_STOP_AT_COUNT_RE = re.compile(AT_TAG_PATTERN, re.IGNORECASE)
+_OU_OPEN_ID_RE = re.compile(r"ou_[A-Za-z0-9_-]+")
+
+
+def _strip_mention_residue(text: str) -> str:
+    """Strip closed tags, then unclosed/tag fragments, then placeholders."""
+    cleaned = _AT_TAG_CLOSED_RE.sub("", text or "")
+    cleaned = _AT_TAG_RESIDUAL_RE.sub("", cleaned)
+    return _USER_PLACEHOLDER_RE.sub("", cleaned)
 
 
 def clean_mention_text(text: str, *, self_bot_name: str = "") -> str:
     """Strip Feishu mention placeholders (@_user_1), <at> tags, and optional @self_bot_name."""
-    cleaned = _AT_PLACEHOLDER_RE.sub("", text or "")
-    cleaned = _AT_XML_TAG_RE.sub("", cleaned)
+    cleaned = _strip_mention_residue(text)
     if self_bot_name:
         cleaned = re.sub(
-            rf"(?<!\S)@{re.escape(self_bot_name)}(?:\s+|$)",
+            rf"(?<!\S)@{re.escape(self_bot_name)}(?:\s+|\Z)",
             "",
             cleaned,
         )
@@ -66,7 +89,7 @@ def parse_control_markers(reply_text: str) -> Tuple[str, ControlMarker, Optional
 
     for line in reply_text.replace("\r\n", "\n").split("\n"):
         stripped = line.lstrip()
-        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        fence_match = re.match(r"\A(`{3,}|~{3,})", stripped)
         if fence_match:
             f_tok = fence_match.group(1)
             trailing = stripped[len(f_tok) :].strip()
@@ -102,35 +125,127 @@ def parse_control_markers(reply_text: str) -> Tuple[str, ControlMarker, Optional
     return cleaned, marker, handoff_target
 
 
-def parse_peer_stop(text: str) -> bool:
+def _mention_open_id(mention: Any) -> Optional[str]:
+    """Extract the resolved ``ou_...`` id from a Mention or a Feishu mention item."""
+    if isinstance(mention, Mapping):
+        open_id = mention.get("open_id")
+        if isinstance(open_id, str):
+            return open_id
+        nested = mention.get("id")
+        if isinstance(nested, Mapping):
+            nested_open_id = nested.get("open_id")
+            if isinstance(nested_open_id, str):
+                return nested_open_id
+        return None
+    open_id = getattr(mention, "open_id", None)
+    return open_id if isinstance(open_id, str) else None
+
+
+def _normalized_mentions(mentions: Any) -> List[Any]:
+    if mentions is None or isinstance(mentions, str):
+        return []
+    if isinstance(mentions, Mapping):
+        return [mentions]
+    try:
+        return list(mentions)
+    except TypeError:
+        return []
+
+
+def _mentions_authorize_peer_stop(
+    mentions: Any, self_open_id: Optional[str]
+) -> bool:
+    """True when the inbound mention list resolves to the intended stop target.
+
+    With ``self_open_id`` the event must mention this exact ``ou_...`` id. With
+    no ``self_open_id`` the frame is accepted only when exactly one mention is
+    present and it resolves to a single ``ou_...`` id (never ``cli_...``), so a
+    bare ``@_user_1`` cannot stop the relay without a resolved target.
+    """
+    items = _normalized_mentions(mentions)
+    ids = [open_id for open_id in (_mention_open_id(item) for item in items) if open_id]
+    if self_open_id is not None:
+        if (
+            not isinstance(self_open_id, str)
+            or _OU_OPEN_ID_RE.fullmatch(self_open_id) is None
+        ):
+            return False
+        return self_open_id in ids
+    return (
+        len(items) == 1
+        and len(ids) == 1
+        and _OU_OPEN_ID_RE.fullmatch(ids[0]) is not None
+    )
+
+
+def _is_mention_residue_only(text: str) -> bool:
+    return not _strip_mention_residue(text).strip()
+
+
+def parse_peer_stop(
+    text: str,
+    mentions: Optional[Iterable[Any]] = None,
+    self_open_id: Optional[str] = None,
+) -> bool:
     """Return True iff ``text`` is a well-formed ``[PEER_STOP]`` control frame.
 
-    The wire form is exactly one plain-text message::
+    Two wire forms are accepted, because Feishu rewrites the outbound tag before
+    the receiver sees it:
 
-        <at user_id="ou_...">名字</at>
-        [PEER_STOP]
+    1. **Outbound / raw XML form** — exactly one real tag, no extra prose::
 
-    No card, no extra prose. The receiver MUST call this predicate at the
-    inbound layer BEFORE any LLM call, set ``RelayState.peer_stop_received`` to
-    true, and swallow the frame silently (no prompt, no counter increment).
-    The owner's next message clears the flag.
+           <at user_id="ou_...">名字</at>
+           [PEER_STOP]
 
-    Strictness is deliberate: a bare ``[PEER_STOP]`` line, prose that merely
-    mentions the marker, an ``@_user_N`` placeholder, a non-``ou_`` target,
-    more than one ``<at>`` tag, or a differently-cased marker must NOT stop the
-    relay. Only the exact schema frame (lowercase ``<at ...>``, uppercase
-    ``[PEER_STOP]``) is accepted.
+       Strict: lowercase ``<at`` with only ``user_id="ou_..."``, a non-empty
+       single-line body, one tag, uppercase ``[PEER_STOP]`` on the last line.
+       When ``self_open_id`` is given it MUST equal the tag's ``user_id`` (a
+       stop frame addressed to Peer C must not stop Peer B).
+
+    2. **Feishu inbound form** — ``im.message.receive_v1`` replaces that tag
+       with an ``@_user_N`` placeholder, so the event text is usually::
+
+           @_user_1
+           [PEER_STOP]
+
+       with the resolved target in ``event.message.mentions[]``. This form is
+       accepted only when the last line is exactly ``[PEER_STOP]``, the lines
+       before it are mention residue only, and the ``mentions`` list resolves
+       to ``self_open_id`` (or, when no ``self_open_id`` is given, to exactly
+       one mention whose id is ``ou_...``). An unresolved ``@_user_1`` with no
+       matching mention, a ``cli_...`` target, prose before the marker, or any
+       line after it is rejected.
+
+    The receiver MUST call this predicate at the inbound layer BEFORE any LLM
+    call, set ``RelayState.peer_stop_received`` to true, and swallow the frame
+    silently (no prompt, no counter increment). The owner's next message clears
+    the flag.
     """
     if not isinstance(text, str):
         return False
-    candidate = text.strip()
+    candidate = text.strip().replace("\r\n", "\n").replace("\r", "\n")
     if not candidate:
         return False
-    # Exactly one <at> tag: anchor the frame and reject any extra tag, even one
-    # hiding after the marker or before the expected one.
-    if len(_PEER_STOP_AT_COUNT_RE.findall(candidate)) != 1:
+    # Exactly one <at> tag is allowed, and a malformed/extra one never falls
+    # back to the mention form (otherwise a forged tag could be ignored).
+    at_tags = _PEER_STOP_AT_COUNT_RE.findall(candidate)
+    if len(at_tags) > 1:
         return False
-    return _PEER_STOP_FRAME_RE.match(candidate) is not None
+    frame = _PEER_STOP_FRAME_RE.match(candidate)
+    if frame is not None:
+        if self_open_id is not None and frame.group(1) != self_open_id:
+            return False
+        return True
+    if at_tags:
+        return False
+
+    # Feishu inbound form: last line is the marker, mention residue before it.
+    lines = candidate.split("\n")
+    if lines[-1].strip() != "[PEER_STOP]":
+        return False
+    if not _is_mention_residue_only("\n".join(lines[:-1])):
+        return False
+    return _mentions_authorize_peer_stop(mentions, self_open_id)
 
 
 def format_relay_footer(
