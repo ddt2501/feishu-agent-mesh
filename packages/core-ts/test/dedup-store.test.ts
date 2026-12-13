@@ -1,3 +1,4 @@
+import type { DedupClaimOptions, DedupKey } from "../../dsh-adapter-spec/types.js";
 import { InMemoryDedupStore } from "../src/dedup-store.js";
 import { deepEqual, equal, ok, throws } from "./assert.js";
 
@@ -82,5 +83,40 @@ export function dedupStoreContractTests(): void {
 
     const stored = store.get(KEY_A);
     equal(stored?.key.messageId, KEY_A.messageId);
+  }
+
+  {
+    throws(() => new InMemoryDedupStore(0));
+    throws(() => new InMemoryDedupStore(Number.NaN));
+    const store = new InMemoryDedupStore(1);
+    throws(() => store.tryClaimInflight(KEY_A, null as unknown as DedupClaimOptions));
+    throws(() => store.tryClaimInflight(KEY_A, { now: null as unknown as number }));
+    throws(() => store.tryClaimInflight(KEY_A, { leaseMs: null as unknown as number }));
+  }
+
+  {
+    const store = new InMemoryDedupStore(1);
+    store.tryClaimInflight(KEY_A, { now: timestamp(0) });
+    store.tryClaimInflight(KEY_B, { now: timestamp(0) });
+    ok(store.get(KEY_A)?.state === "inflight");
+
+    store.markTerminal(KEY_A, "done");
+    store.tryClaimInflight(
+      { chatId: "oc_third", messageId: "om_message_c" },
+      { now: timestamp(0) },
+    );
+    equal(store.get(KEY_B)?.state, "inflight");
+
+    store.markTerminal(KEY_B, "aborted");
+    const late = store.markTerminal(KEY_B, "done");
+    equal(late.state, "aborted");
+  }
+
+  {
+    const store = new InMemoryDedupStore();
+    const claimed = store.tryClaimInflight(
+      { ...KEY_A, sessionId: "session-x" } as DedupKey,
+    );
+    equal("sessionId" in claimed.record.key, false);
   }
 }
