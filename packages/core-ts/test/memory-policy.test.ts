@@ -1,32 +1,37 @@
 import { MemoryDualLockPolicy } from "../src/index.js";
-
-function assertTrue(condition: boolean, message: string): void {
-  if (!condition) {
-    throw new Error(message);
-  }
-}
+import { equal, notEqual, throws } from "./assert.js";
 
 export function memoryPolicyContractTests(): void {
   const policy = new MemoryDualLockPolicy();
 
   const ownerUser = policy.decide({ sourceKind: "user", role: "owner", trustLevel: "owner" });
-  assertTrue(ownerUser.allow, "owner user message may enter memory ingest");
+  equal(ownerUser.allow, true);
 
   const peerRole = policy.decide({ sourceKind: "user", role: "peer", trustLevel: "owner" });
-  assertTrue(!peerRole.allow, "peer role lock denies before source-kind evaluation");
+  equal(peerRole.allow, false);
 
   const groupMember = policy.decide({
     sourceKind: "user",
     role: "member",
     trustLevel: "group_member",
   });
-  assertTrue(!groupMember.allow, "group_member user message must be denied before ingest");
+  equal(groupMember.allow, false);
 
   const peerRelay = policy.decide({ sourceKind: "peer-relay", role: "peer" });
-  assertTrue(!peerRelay.allow, "peer-relay source must be denied");
+  equal(peerRelay.allow, false);
 
   const unknownTrust = policy.decide({ sourceKind: "user", role: "member" });
-  assertTrue(!unknownTrust.allow, "null/unknown trust level must be denied");
-}
+  equal(unknownTrust.allow, false);
 
-void memoryPolicyContractTests;
+  const nullInput = policy.decide(null);
+  equal(nullInput.allow, false);
+  const undefinedInput = policy.decide(undefined);
+  equal(undefinedInput.allow, false);
+
+  const firstDeny = policy.decide({ sourceKind: "peer-relay" });
+  const secondDeny = policy.decide({ sourceKind: "peer-relay" });
+  notEqual(firstDeny, secondDeny);
+  throws(() => {
+    firstDeny.allow = true;
+  });
+}
