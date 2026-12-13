@@ -112,5 +112,23 @@ export function relayStateContractTests(): void {
       (snapshot as unknown as Record<string, unknown>).localTurnCount = 9;
     });
     equal(machine.toJSON().localTurnCount, 0);
+
+    const restored = new RelayStateMachine({
+      ...machine.snapshot(),
+      ownerOpenIds: machine.ownerOpenIds,
+    });
+    equal(restored.lastSpeakerLogicalId, "");
+    equal(restored.defaultPeerLogicalId, "");
+  }
+
+  {
+    const emptyOwners = new RelayStateMachine({ chatId: "oc_group_demo" });
+    ok(Object.isFrozen(emptyOwners.ownerOpenIds));
+    throws(() => {
+      (emptyOwners.ownerOpenIds as string[]).push(OWNER);
+    });
+
+    const provided = state();
+    ok(Object.isFrozen(provided.ownerOpenIds));
   }
 }

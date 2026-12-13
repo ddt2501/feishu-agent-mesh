@@ -77,7 +77,7 @@ function optionalDefinedString(
     throw new Error(`${fieldName} must be a string, got ${typeof value}`);
   }
   const trimmed = value.trim();
-  if (trimmed === "") {
+  if (value !== "" && trimmed === "") {
     throw new Error(`${fieldName} must not be blank`);
   }
   return trimmed;
@@ -114,7 +114,7 @@ function optionalDefinedInt(
 
 function normalizeOwnerOpenIds(ownerOpenIds: readonly string[] | undefined): readonly string[] {
   if (ownerOpenIds === undefined) {
-    return [];
+    return Object.freeze([]);
   }
   if (!Array.isArray(ownerOpenIds)) {
     throw new Error("ownerOpenIds must be an array of strings");
