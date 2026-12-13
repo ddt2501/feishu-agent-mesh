@@ -112,6 +112,7 @@ export function protocolContractTests(): void {
   );
   const multiline = "line one\n\nline two\n  indented";
   assertEqual(cleanMentionText(multiline), multiline, "newlines and indentation are preserved");
+  assertEqual(parseControlMarkers(null as unknown as string).marker, "none");
   assertTrue(
     parsePeerStop(inboundFrame, [{ id: { open_id: selfOpenId } }], selfOpenId),
     "nested mention open_id must resolve",

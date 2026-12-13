@@ -126,7 +126,7 @@ export function cleanMentionText(text: string, selfBotName = ""): string {
     return "";
   }
   let cleaned = stripMentionResidue(text);
-  if (selfBotName) {
+  if (typeof selfBotName === "string" && selfBotName) {
     const escaped = selfBotName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     cleaned = cleaned.replace(
       new RegExp(`(?:^|(?<=\\s))@${escaped}(?=\\s|$)`, "g"),
@@ -341,7 +341,7 @@ export function parseRelayFooter(text: string): ParsedRelayFooter | null {
  * outside fenced code blocks.
  */
 export function parseControlMarkers(replyText: string): ControlMarkerResult {
-  if (!replyText) {
+  if (typeof replyText !== "string" || !replyText) {
     return { body: "", marker: "none", handoffTarget: null };
   }
 
@@ -506,8 +506,8 @@ export function truncatePlainRelayBody(
   }
 
   let truncated = stripTrailingMentionFragment(
-    cleanMentionText(body.slice(0, guard.maxBodyLength)).trimEnd(),
-  );
+    cleanMentionText(body.slice(0, guard.maxBodyLength)),
+  ).trimEnd();
   if (!truncated || mentionResiduePresent(truncated)) {
     truncated = TRUNCATION_FALLBACK_BODY;
   }
