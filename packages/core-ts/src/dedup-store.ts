@@ -31,6 +31,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function sanitizeKey(key: DedupKey): DedupKey {
+  if (!isRecord(key)) {
+    throw new Error("dedup key must be an object");
+  }
   return {
     chatId: requireNonEmptyString("chatId", key.chatId),
     messageId: requireNonEmptyString("messageId", key.messageId),
@@ -119,6 +122,13 @@ export class InMemoryDedupStore implements DedupStore {
       return { outcome: "claimed", record: copyRecord(renewed) };
     }
 
+    if (this.records.size >= this.maxRecords) {
+      this.evictReclaimable(now);
+      if (this.records.size >= this.maxRecords) {
+        throw new Error("dedup store capacity exhausted; no reclaimable record is available");
+      }
+    }
+
     const record: DedupRecord = {
       key: sanitized,
       state: "inflight",
@@ -127,7 +137,6 @@ export class InMemoryDedupStore implements DedupStore {
       leaseExpiresAt: now + leaseMs,
     };
     this.records.set(storageKey, record);
-    this.evictOldRecords();
     return { outcome: "claimed", record: copyRecord(record) };
   }
 
@@ -180,20 +189,36 @@ export class InMemoryDedupStore implements DedupStore {
     return aborted;
   }
 
-  private evictOldRecords(): void {
-    while (this.records.size > this.maxRecords) {
+  private evictReclaimable(now: number): void {
+    while (this.records.size >= this.maxRecords) {
       let terminalKey: string | undefined;
+      let exhaustedKey: string | undefined;
+
       for (const [storageKey, record] of this.records) {
         if (record.state !== "inflight") {
           terminalKey = storageKey;
           break;
         }
+        if (
+          record.leaseExpiresAt !== undefined &&
+          now >= record.leaseExpiresAt &&
+          record.retryCount >= MAX_RECLAIM_COUNT
+        ) {
+          exhaustedKey = storageKey;
+        }
       }
-      if (terminalKey === undefined) {
-        // Preserve active inflight records rather than evicting a live claim.
-        break;
+
+      if (terminalKey !== undefined) {
+        this.records.delete(terminalKey);
+        continue;
       }
-      this.records.delete(terminalKey);
+      if (exhaustedKey !== undefined) {
+        this.records.delete(exhaustedKey);
+        continue;
+      }
+
+      // Preserve valid active inflight claims rather than growing past the capacity bound.
+      break;
     }
   }
 }

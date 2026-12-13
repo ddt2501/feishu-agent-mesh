@@ -97,16 +97,32 @@ export function dedupStoreContractTests(): void {
   {
     const store = new InMemoryDedupStore(1);
     store.tryClaimInflight(KEY_A, { now: timestamp(0) });
-    store.tryClaimInflight(KEY_B, { now: timestamp(0) });
+    throws(() => store.tryClaimInflight(KEY_B, { now: timestamp(0) }));
     ok(store.get(KEY_A)?.state === "inflight");
 
     store.markTerminal(KEY_A, "done");
-    store.tryClaimInflight(
-      { chatId: "oc_third", messageId: "om_message_c" },
-      { now: timestamp(0) },
-    );
+    const claimB = store.tryClaimInflight(KEY_B, { now: timestamp(0) });
+    equal(claimB.outcome, "claimed");
     equal(store.get(KEY_B)?.state, "inflight");
+  }
 
+  {
+    const store = new InMemoryDedupStore(1);
+    store.tryClaimInflight(KEY_A, { now: timestamp(0), leaseMs: LEASE_MS });
+    store.tryClaimInflight(KEY_A, { now: timestamp(1), leaseMs: LEASE_MS });
+    store.tryClaimInflight(KEY_A, { now: timestamp(2), leaseMs: LEASE_MS });
+    const capped = store.tryClaimInflight(KEY_A, { now: timestamp(3), leaseMs: LEASE_MS });
+    equal(capped.outcome, "replayed");
+
+    const claimB = store.tryClaimInflight(KEY_B, { now: timestamp(3) });
+    equal(claimB.outcome, "claimed");
+  }
+
+  {
+    const store = new InMemoryDedupStore(2);
+    store.tryClaimInflight(KEY_A, { now: timestamp(0) });
+    store.tryClaimInflight(KEY_B, { now: timestamp(0) });
+    store.markTerminal(KEY_A, "done");
     store.markTerminal(KEY_B, "aborted");
     const late = store.markTerminal(KEY_B, "done");
     equal(late.state, "aborted");
