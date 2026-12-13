@@ -110,6 +110,8 @@ export function protocolContractTests(): void {
     "hello",
     "repeated self mention names are cleaned",
   );
+  const multiline = "line one\n\nline two\n  indented";
+  assertEqual(cleanMentionText(multiline), multiline, "newlines and indentation are preserved");
   assertTrue(
     parsePeerStop(inboundFrame, [{ id: { open_id: selfOpenId } }], selfOpenId),
     "nested mention open_id must resolve",
@@ -119,11 +121,19 @@ export function protocolContractTests(): void {
   assertEqual(safeDisplayName(""), "协作机器人");
   throws(() => checkTextRelaySize("body", "footer", -1));
   throws(() => checkTextRelaySize("body", "footer", Number.NaN));
+  throws(() => checkTextRelaySize("body", "footer", 1.5));
   throws(() => formatRelayFooter(Number.NaN, 4, 1, "om_demo_message"));
 
   const truncated = truncatePlainRelayBody("x".repeat(4001), "", 0);
   assertEqual(truncated.truncated, true);
   assertEqual(truncated.body.length, 4000);
+
+  const tagSplit = truncatePlainRelayBody("@_user_1 " + "x".repeat(4001), "", 0);
+  assertTrue(!mentionResiduePresent(tagSplit.body), "truncated body has no trailing mention fragment");
+
+  const downgrade = truncatePlainRelayBody("body", "", 4000);
+  assertEqual(downgrade.downgradeToCardReport, true);
+  assertEqual(downgrade.body, downgrade.fallbackBody);
 
   assertEqual(parseControlMarkers("reply\n[NEEDS_OWNER]").marker, "needs_owner");
   assertEqual(parseControlMarkers("reply\n[HANDOFF: next]").marker, "handoff");

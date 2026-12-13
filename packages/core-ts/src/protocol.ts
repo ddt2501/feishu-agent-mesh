@@ -109,6 +109,9 @@ function mentionsAuthorizePeerStop(
 
 /** Strip closed tags, residual/unclosed tag fragments, and mention placeholders. */
 export function stripMentionResidue(text: string): string {
+  if (typeof text !== "string") {
+    return "";
+  }
   let cleaned = text || "";
   if (/<\/at>/i.test(cleaned)) {
     cleaned = cleaned.replace(AT_CLOSED_RE, "");
@@ -119,6 +122,9 @@ export function stripMentionResidue(text: string): string {
 
 /** Strip mention residue and an optional self bot display name. */
 export function cleanMentionText(text: string, selfBotName = ""): string {
+  if (typeof text !== "string") {
+    return "";
+  }
   let cleaned = stripMentionResidue(text);
   if (selfBotName) {
     const escaped = selfBotName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -127,11 +133,14 @@ export function cleanMentionText(text: string, selfBotName = ""): string {
       "",
     );
   }
-  return cleaned.replace(/\s{2,}/g, " ").trim();
+  return cleaned.trim();
 }
 
 /** True when the body still carries an `<at>` tag or `@_user_N` placeholder. */
 export function mentionResiduePresent(body: string): boolean {
+  if (typeof body !== "string") {
+    return false;
+  }
   return AT_TAG_DETECT_RE.test(body) || /@_user_\d*(?![A-Za-z0-9_])/i.test(body);
 }
 
@@ -390,7 +399,7 @@ export function isRelayCommandToSelf(
   mentions: ProtocolMention[] | undefined,
   selfOpenId: string,
 ): boolean {
-  if (!OPEN_ID_RE.test(selfOpenId)) {
+  if (typeof text !== "string" || !OPEN_ID_RE.test(selfOpenId)) {
     return false;
   }
   const cleaned = cleanMentionText(text);
@@ -407,6 +416,21 @@ export interface PlainRelayBodyResult {
   body: string;
   truncated: boolean;
   guard: RelaySizeGuardResult;
+  fallbackBody: string;
+  downgradeToCardReport: boolean;
+}
+
+const TRUNCATION_FALLBACK_BODY = "（内容超长已截断，完整内容请看 Git 仓库）";
+const TRAILING_FRAGMENT_RE = /(?:<[^\s>]*|@_[^\s]*|@)$/;
+
+function stripTrailingMentionFragment(text: string): string {
+  let current = text;
+  let previous = "";
+  while (current !== previous) {
+    previous = current;
+    current = current.replace(TRAILING_FRAGMENT_RE, "");
+  }
+  return current;
 }
 
 /**
@@ -426,10 +450,10 @@ export function checkTextRelaySize(
   }
   if (
     typeof atTagOverhead !== "number" ||
-    !Number.isFinite(atTagOverhead) ||
+    !Number.isInteger(atTagOverhead) ||
     atTagOverhead < 0
   ) {
-    throw new Error("atTagOverhead must be a finite non-negative number");
+    throw new Error("atTagOverhead must be a non-negative integer");
   }
 
   const footerSuffix = footer ? `\n\n${footer}` : "";
@@ -455,8 +479,44 @@ export function truncatePlainRelayBody(
   atTagOverhead = 0,
 ): PlainRelayBodyResult {
   const guard = checkTextRelaySize(body, footer, atTagOverhead);
+  const footerSuffix = footer ? `\n\n${footer}` : "";
+  const overhead = atTagOverhead + footerSuffix.length;
+  const downgradeToCardReport =
+    overhead >= MAX_TEXT_RELAY_CHARS ||
+    overhead + TRUNCATION_FALLBACK_BODY.length > MAX_TEXT_RELAY_CHARS;
+
   if (guard.allowed) {
-    return { body, truncated: false, guard };
+    return {
+      body,
+      truncated: false,
+      guard,
+      fallbackBody: TRUNCATION_FALLBACK_BODY,
+      downgradeToCardReport: false,
+    };
   }
-  return { body: body.slice(0, guard.maxBodyLength), truncated: true, guard };
+
+  if (downgradeToCardReport) {
+    return {
+      body: TRUNCATION_FALLBACK_BODY,
+      truncated: true,
+      guard,
+      fallbackBody: TRUNCATION_FALLBACK_BODY,
+      downgradeToCardReport: true,
+    };
+  }
+
+  let truncated = stripTrailingMentionFragment(
+    cleanMentionText(body.slice(0, guard.maxBodyLength)).trimEnd(),
+  );
+  if (!truncated || mentionResiduePresent(truncated)) {
+    truncated = TRUNCATION_FALLBACK_BODY;
+  }
+
+  return {
+    body: truncated,
+    truncated: true,
+    guard,
+    fallbackBody: TRUNCATION_FALLBACK_BODY,
+    downgradeToCardReport: false,
+  };
 }
