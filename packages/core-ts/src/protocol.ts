@@ -17,6 +17,7 @@ export const MAX_TEXT_RELAY_CHARS = 4000;
 const MAX_FOOTER_MESSAGE_ID_CHARS = 128;
 
 const AT_TAG_PATTERN = /<at\b/gi;
+const AT_TAG_DETECT_RE = /<at\b/i;
 const AT_CLOSED_RE = /<at\b[^>]*>.*?<\/at>\s*/gis;
 const AT_RESIDUAL_RE = /<at\b[^>\n]*>?\s*/gi;
 const USER_PLACEHOLDER_RE = /@_user_\d*(?![A-Za-z0-9_])\s*/gi;
@@ -58,13 +59,29 @@ function normalizeText(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value === null || typeof value !== "object") {
+    return null;
+  }
+  return value as Record<string, unknown>;
+}
+
+function stringField(record: Record<string, unknown>, field: string): string | undefined {
+  const value = record[field];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 function mentionOpenId(mention: ProtocolMention): string | undefined {
-  const maybe = mention as { openId?: string; open_id?: string };
-  return typeof maybe.openId === "string" && maybe.openId
-    ? maybe.openId
-    : typeof maybe.open_id === "string"
-      ? maybe.open_id
-      : undefined;
+  const record = asRecord(mention);
+  if (!record) {
+    return undefined;
+  }
+  const direct = stringField(record, "openId") ?? stringField(record, "open_id");
+  if (direct) {
+    return direct;
+  }
+  const nested = asRecord(record.id);
+  return nested ? stringField(nested, "open_id") ?? stringField(nested, "openId") : undefined;
 }
 
 function normalizeMentions(mentions: ProtocolMention[] | undefined): ProtocolMention[] {
@@ -105,14 +122,17 @@ export function cleanMentionText(text: string, selfBotName = ""): string {
   let cleaned = stripMentionResidue(text);
   if (selfBotName) {
     const escaped = selfBotName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    cleaned = cleaned.replace(new RegExp(`(^|\\s)@${escaped}(?:\\s+|$)`, "g"), "$1");
+    cleaned = cleaned.replace(
+      new RegExp(`(?:^|(?<=\\s))@${escaped}(?=\\s|$)`, "g"),
+      "",
+    );
   }
-  return cleaned.trim();
+  return cleaned.replace(/\s{2,}/g, " ").trim();
 }
 
 /** True when the body still carries an `<at>` tag or `@_user_N` placeholder. */
 export function mentionResiduePresent(body: string): boolean {
-  return AT_TAG_PATTERN.test(body) || /@_user_\d*(?![A-Za-z0-9_])/i.test(body);
+  return AT_TAG_DETECT_RE.test(body) || /@_user_\d*(?![A-Za-z0-9_])/i.test(body);
 }
 
 /**
@@ -203,7 +223,20 @@ function annotateFencedLines(text: string): Array<{ line: string; inFence: boole
 }
 
 function footerPart(value: number | null | undefined): string {
-  return value === null || value === undefined ? "?" : String(Math.trunc(value));
+  if (value === null || value === undefined) {
+    return "?";
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new Error(`footer turn value must be a finite non-negative integer, got ${String(value)}`);
+  }
+  return String(value);
+}
+
+/** Remove tag/newline characters from a peer display name and cap it for wire use. */
+export function safeDisplayName(name: unknown): string {
+  const raw = typeof name === "string" ? name : "";
+  const cleaned = raw.replace(/[<>\r\n]/g, "").trim();
+  return cleaned.slice(0, 48) || "协作机器人";
 }
 
 /** Render the ONE canonical relay footer shared by every mesh node. */
@@ -369,6 +402,13 @@ export function isRelayCommandToSelf(
     .includes(selfOpenId);
 }
 
+/** Truncated plain-text body plus the guard verdict that produced it. */
+export interface PlainRelayBodyResult {
+  body: string;
+  truncated: boolean;
+  guard: RelaySizeGuardResult;
+}
+
 /**
  * Check the plain-text relay size guard. `atTagOverhead` is the real `<at>`
  * prefix rendered by the adapter; the footer suffix is counted in full.
@@ -378,6 +418,20 @@ export function checkTextRelaySize(
   footer: string,
   atTagOverhead = 0,
 ): RelaySizeGuardResult {
+  if (typeof body !== "string") {
+    throw new Error("body must be a string");
+  }
+  if (typeof footer !== "string") {
+    throw new Error("footer must be a string");
+  }
+  if (
+    typeof atTagOverhead !== "number" ||
+    !Number.isFinite(atTagOverhead) ||
+    atTagOverhead < 0
+  ) {
+    throw new Error("atTagOverhead must be a finite non-negative number");
+  }
+
   const footerSuffix = footer ? `\n\n${footer}` : "";
   const overhead = atTagOverhead + footerSuffix.length;
   const totalLength = body.length + overhead;
@@ -392,4 +446,17 @@ export function checkTextRelaySize(
       ? undefined
       : `plain-text relay exceeds ${MAX_TEXT_RELAY_CHARS} characters; use card_report`,
   };
+}
+
+/** Return a body within the plain-text budget; callers should use card_report when truncation is required. */
+export function truncatePlainRelayBody(
+  body: string,
+  footer: string,
+  atTagOverhead = 0,
+): PlainRelayBodyResult {
+  const guard = checkTextRelaySize(body, footer, atTagOverhead);
+  if (guard.allowed) {
+    return { body, truncated: false, guard };
+  }
+  return { body: body.slice(0, guard.maxBodyLength), truncated: true, guard };
 }
