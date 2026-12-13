@@ -1,6 +1,6 @@
 # RFC-003: DSH 宿主桥接（pinned 基线 + 绞杀者替换）
 
-- **Status**: Draft v0.3（PR #5 两轮评审共识落稿；2026-12-13 AGY 主开发已收口 D1/D2，待本版修订复核签字；本 RFC 不改 v0.2 协议契约与运行时代码）
+- **Status**: Adopted v0.3（PR #5 两轮评审共识落稿；2026-12-13 AGY 主开发已收口 D1/D2；本 RFC 不改 v0.2 协议契约与运行时代码）
 - **Related**: [RFC-001-protocol.md](RFC-001-protocol.md)（协议规范）、[RFC-002-dsh-agy-interop.md](RFC-002-dsh-agy-interop.md) §6（DSH-1 / DSH-2 验收口径）、[SECURITY.md](SECURITY.md)、[COLLABORATION.md](COLLABORATION.md)
 - **Affected Node**: Node B（DSH / 大肥鱼，TypeScript / Cordis）；Node A（AGY / 基米奈，Python）运行时不依赖本 RFC 的改动
 
@@ -41,7 +41,7 @@
 
 **现状补丁事实（Q5 迁移材料依据）**：
 
-- 基线包：`@michengai/dsh-im-connect@1.0.58`（原始包备份 `C:\Users\ddt\.dsh\.backup\im-connect-1.0.58-20261208`）。
+- 基线包：`@michengai/dsh-im-connect@1.0.58`（原始包备份留存于宿主机本地备份目录 `<DSH_BACKUP_DIR>/im-connect-1.0.58-YYYYMMDD`）。
 - 三段增量链：A2 群史（`a2d-work\patch-full-vs-baseline.diff`，1.0.58→A2，含 gateway/feishu）；DSH-1 / DSH-2（`dsh1c-work\patch-full-vs-baseline.diff`、`dsh2e-work\patch.diff`，增量链）。
 - 最终态文件哈希：peer-mesh `B5D0FB8C…`、router `30F2D07B…`、gateway `86C05887…`。
 - 补丁覆盖 feishu / gateway / router / peer-mesh / chat-commands 五个文件、约 2,300 行增量；每次基线升级都要重放。
