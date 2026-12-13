@@ -1,3 +1,4 @@
+import type { MemoryIngestInput } from "../src/memory-policy.js";
 import { MemoryDualLockPolicy } from "../src/index.js";
 import { equal, notEqual, throws } from "./assert.js";
 
@@ -27,11 +28,13 @@ export function memoryPolicyContractTests(): void {
   equal(nullInput.allow, false);
   const undefinedInput = policy.decide(undefined);
   equal(undefinedInput.allow, false);
+  const arrayInput = policy.decide([] as unknown as MemoryIngestInput);
+  equal(arrayInput.allow, false);
 
   const firstDeny = policy.decide({ sourceKind: "peer-relay" });
   const secondDeny = policy.decide({ sourceKind: "peer-relay" });
   notEqual(firstDeny, secondDeny);
   throws(() => {
-    firstDeny.allow = true;
+    (firstDeny as unknown as Record<string, unknown>).allow = true;
   });
 }

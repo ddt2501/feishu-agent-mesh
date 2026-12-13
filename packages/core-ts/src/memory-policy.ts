@@ -19,8 +19,8 @@ export interface MemoryIngestInput {
 }
 
 export interface MemoryPolicyDecision {
-  allow: boolean;
-  reason: string;
+  readonly allow: boolean;
+  readonly reason: string;
 }
 
 function deny(reason: string): MemoryPolicyDecision {
@@ -35,7 +35,7 @@ function allow(): MemoryPolicyDecision {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object";
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 export class MemoryDualLockPolicy {
