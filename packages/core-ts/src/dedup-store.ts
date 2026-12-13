@@ -26,6 +26,10 @@ function requireNonEmptyString(field: string, value: unknown): string {
   return value.trim();
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function sanitizeKey(key: DedupKey): DedupKey {
   return {
     chatId: requireNonEmptyString("chatId", key.chatId),
@@ -42,25 +46,55 @@ function recordKey(key: DedupKey): string {
 function copyRecord(record: DedupRecord): DedupRecord {
   return {
     ...record,
-    key: { ...record.key },
+    key: {
+      chatId: record.key.chatId,
+      messageId: record.key.messageId,
+    },
   };
+}
+
+function sanitizeOptions(options: DedupClaimOptions | null | undefined): {
+  now: number;
+  leaseMs: number;
+} {
+  if (options === undefined) {
+    return { now: Date.now(), leaseMs: DEFAULT_LEASE_MS };
+  }
+  if (!isRecord(options)) {
+    throw new Error("dedup claim options must be an object");
+  }
+
+  if (options.now === null) {
+    throw new Error("now must be a finite non-negative timestamp");
+  }
+  if (options.leaseMs === null) {
+    throw new Error("leaseMs must be a finite non-negative number");
+  }
+  const now = options.now ?? Date.now();
+  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
+  if (typeof now !== "number" || !Number.isFinite(now) || now < 0) {
+    throw new Error("now must be a finite non-negative timestamp");
+  }
+  if (typeof leaseMs !== "number" || !Number.isFinite(leaseMs) || leaseMs < 0) {
+    throw new Error("leaseMs must be a finite non-negative number");
+  }
+  return { now, leaseMs };
 }
 
 export class InMemoryDedupStore implements DedupStore {
   private readonly records = new Map<string, DedupRecord>();
+  private readonly maxRecords: number;
 
-  constructor(private readonly maxRecords: number = MAX_RECORDS) {}
+  constructor(maxRecords: number = MAX_RECORDS) {
+    if (typeof maxRecords !== "number" || !Number.isInteger(maxRecords) || maxRecords < 1) {
+      throw new Error("maxRecords must be an integer >= 1");
+    }
+    this.maxRecords = maxRecords;
+  }
 
   tryClaimInflight(key: DedupKey, options: DedupClaimOptions = {}): DedupClaim {
     const sanitized = sanitizeKey(key);
-    const now = options.now ?? Date.now();
-    const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-    if (!Number.isFinite(leaseMs) || leaseMs < 0) {
-      throw new Error("leaseMs must be a finite non-negative number");
-    }
-    if (!Number.isFinite(now) || now < 0) {
-      throw new Error("now must be a finite non-negative timestamp");
-    }
+    const { now, leaseMs } = sanitizeOptions(options);
 
     const storageKey = recordKey(sanitized);
     const existing = this.records.get(storageKey);
@@ -99,12 +133,16 @@ export class InMemoryDedupStore implements DedupStore {
 
   markTerminal(key: DedupKey, state: "done" | "aborted"): DedupRecord {
     const sanitized = sanitizeKey(key);
+    if (state !== "done" && state !== "aborted") {
+      throw new Error(`unknown dedup terminal state ${String(state)}`);
+    }
     const existing = this.get(sanitized);
     if (!existing) {
       throw new Error(`DedupStore record not found for ${recordKey(sanitized)}`);
     }
     if (existing.state !== "inflight") {
-      throw new Error(`Cannot ${state} a ${existing.state} DedupStore record`);
+      // A late terminal transition must not overwrite an already committed terminal record.
+      return copyRecord(existing);
     }
 
     const record: DedupRecord = {
@@ -144,11 +182,18 @@ export class InMemoryDedupStore implements DedupStore {
 
   private evictOldRecords(): void {
     while (this.records.size > this.maxRecords) {
-      const oldestKey = this.records.keys().next().value;
-      if (oldestKey === undefined) {
+      let terminalKey: string | undefined;
+      for (const [storageKey, record] of this.records) {
+        if (record.state !== "inflight") {
+          terminalKey = storageKey;
+          break;
+        }
+      }
+      if (terminalKey === undefined) {
+        // Preserve active inflight records rather than evicting a live claim.
         break;
       }
-      this.records.delete(oldestKey);
+      this.records.delete(terminalKey);
     }
   }
 }
