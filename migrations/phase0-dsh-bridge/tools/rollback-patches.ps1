@@ -5,14 +5,29 @@
 
 .DESCRIPTION
     Applies the patches in reverse order with:
-        git -c core.autocrlf=false apply -R -p1
-    and verifies the SHA-256 of six tracked files after every step. The final
-    state must be byte-identical to 1.0.58, with lib/engine/peer-mesh.js absent.
+        git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1
+    and verifies, after every step:
+      1. the SHA-256 of six tracked files at the previous checkpoint;
+      2. that the step changed NOTHING under -Base outside that step's known
+         file list.
+    The final state must be byte-identical to 1.0.58, with lib/engine/peer-mesh.js
+    absent.
 
-    This script never deletes state files. See the reminder printed at the end.
+    Patch artifacts are fail-closed: the SHA-256 of every patch file is checked
+    BEFORE the first reverse apply, and a mismatch aborts with exit 2. Local
+    debugging can bypass the check with -SkipPatchChecksum (or -Force).
+
+    git is invoked directly (no shell); GIT_CEILING_DIRECTORIES is set to the
+    parent of -Base and a foreign work tree above -Base aborts the run, so a
+    copy inside another repository can never rewrite that repository.
+
+    This script never deletes state files. See the reminder printed at the end:
+    1.0.58 does not load peer-mesh-state.json and will NOT rewrite
+    auto_relay_enabled to false by itself, so run /relay off first.
 
 .PARAMETER Base
-    Directory containing the patched plugin copy (modified in place).
+    Directory containing the patched plugin copy (modified in place). It must
+    not live inside another git work tree.
 
 .PARAMETER BackupRoot
     Directory containing the patch work directories (a2d-work, dsh1c-work, ...).
@@ -24,10 +39,12 @@
     Validate the current state, print the reverse plan, do not modify files.
 
 .PARAMETER Force
-    Skip the current-state hash check. Use only for controlled recovery.
+    Skip the current-state hash check AND the patch-checksum check. Controlled
+    recovery / debugging only.
 
-.PARAMETER StrictPatchChecksum
-    Treat a patch-file checksum mismatch as an error (default: warning).
+.PARAMETER SkipPatchChecksum
+    Skip the patch-file SHA-256 check (local debugging only). The per-step
+    "no unexpected files" check remains active either way.
 
 .EXAMPLE
     pwsh -NoProfile -File ./tools/rollback-patches.ps1 -Base <PLUGIN_COPY> -BackupRoot <DSH_BACKUP_DIR> -From DSH-2f
@@ -35,11 +52,12 @@
 .NOTES
     Exit codes:
       0  rollback completed and the baseline hashes matched
-      2  usage / path / patch file problem
+      2  usage / path / patch file problem / patch checksum mismatch
+         (fail-closed) / foreign git work tree above -Base
       3  -Base does not match the expected -From state (use -Force to override)
       4  git not found
       5  git apply -R rejected a patch
-      6  post-step file hash mismatch
+      6  post-step verification failed (hashes or unexpected file changes)
 #>
 [CmdletBinding()]
 param(
@@ -49,7 +67,7 @@ param(
     [string]$From = 'DSH-2f',
     [switch]$DryRun,
     [switch]$Force,
-    [switch]$StrictPatchChecksum
+    [switch]$SkipPatchChecksum
 )
 
 Set-StrictMode -Version Latest
@@ -143,15 +161,16 @@ $script:Stages = [ordered]@{
     }
 }
 
+# Reverse steps. Files = the only paths this step may touch under -Base.
 $script:Steps = @(
-    [pscustomobject]@{ Stage = 'A2';     Pre = '1.0.58'; WorkDir = 'a2d-work';   Patch = 'patch-full-vs-baseline.diff'; PatchSha = '4EB1BBF9FFB1E3E9B3EEAB61DC20C916EF94B684EBA6A27F2D48A7A1E7E2C2B3' }
-    [pscustomobject]@{ Stage = 'DSH-1c'; Pre = '1.0.58'; WorkDir = 'dsh1c-work'; Patch = 'patch-full-vs-baseline.diff'; PatchSha = 'A75EA3610B2D0759B99AB582A428C9C80143D77EC36EF2B624651688D88FFBBC' }
-    [pscustomobject]@{ Stage = 'DSH-2';  Pre = 'DSH-1c'; WorkDir = 'dsh2-work';  Patch = 'patch.diff'; PatchSha = '4E2F05CAA581FEDB50ECA90AA5BB08AA9C2A6DDC7ED5ED588F1C70C29C080B7C' }
-    [pscustomobject]@{ Stage = 'DSH-2b'; Pre = 'DSH-2';  WorkDir = 'dsh2b-work'; Patch = 'patch.diff'; PatchSha = '93B2D7CC2DE4FC4EF542CEE982F7D17D59625BD570DAB0006735E13C941FF135' }
-    [pscustomobject]@{ Stage = 'DSH-2c'; Pre = 'DSH-2b'; WorkDir = 'dsh2c-work'; Patch = 'patch.diff'; PatchSha = '0D5ED7230F22DF9EFC8AE0C6C558CEB69480FE1634DDD9BD100313B86F7032C9' }
-    [pscustomobject]@{ Stage = 'DSH-2d'; Pre = 'DSH-2c'; WorkDir = 'dsh2d-work'; Patch = 'patch.diff'; PatchSha = '512252E53A1D0A555F2D892440A3F9EACD552F142BC79F4BA60C3012A05A916A' }
-    [pscustomobject]@{ Stage = 'DSH-2e'; Pre = 'DSH-2d'; WorkDir = 'dsh2e-work'; Patch = 'patch.diff'; PatchSha = 'A7E0C95E29916757327A01D61D60B62A33A17148A65B630ED0E8561E158B3024' }
-    [pscustomobject]@{ Stage = 'DSH-2f'; Pre = 'DSH-2e'; WorkDir = 'dsh2f-work'; Patch = 'patch.diff'; PatchSha = '851F43D83DABC7569C7D52CBFDB8316A5A4F61E1ED37142264D7913E88F75D33' }
+    [pscustomobject]@{ Stage = 'A2';     Pre = '1.0.58'; WorkDir = 'a2d-work';   Patch = 'patch-full-vs-baseline.diff'; PatchSha = '4EB1BBF9FFB1E3E9B3EEAB61DC20C916EF94B684EBA6A27F2D48A7A1E7E2C2B3'; Files = @('lib/channels/feishu.js', 'lib/engine/gateway.js') }
+    [pscustomobject]@{ Stage = 'DSH-1c'; Pre = '1.0.58'; WorkDir = 'dsh1c-work'; Patch = 'patch-full-vs-baseline.diff'; PatchSha = 'A75EA3610B2D0759B99AB582A428C9C80143D77EC36EF2B624651688D88FFBBC'; Files = @('lib/channels/feishu.js', 'lib/engine/gateway.js', 'lib/engine/peer-mesh.js') }
+    [pscustomobject]@{ Stage = 'DSH-2';  Pre = 'DSH-1c'; WorkDir = 'dsh2-work';  Patch = 'patch.diff'; PatchSha = '4E2F05CAA581FEDB50ECA90AA5BB08AA9C2A6DDC7ED5ED588F1C70C29C080B7C'; Files = @('lib/engine/peer-mesh.js', 'lib/engine/router.js', 'lib/engine/gateway.js', 'lib/index.js') }
+    [pscustomobject]@{ Stage = 'DSH-2b'; Pre = 'DSH-2';  WorkDir = 'dsh2b-work'; Patch = 'patch.diff'; PatchSha = '93B2D7CC2DE4FC4EF542CEE982F7D17D59625BD570DAB0006735E13C941FF135'; Files = @('lib/engine/chat-commands.js', 'lib/engine/gateway.js', 'lib/engine/peer-mesh.js', 'lib/engine/router.js') }
+    [pscustomobject]@{ Stage = 'DSH-2c'; Pre = 'DSH-2b'; WorkDir = 'dsh2c-work'; Patch = 'patch.diff'; PatchSha = '0D5ED7230F22DF9EFC8AE0C6C558CEB69480FE1634DDD9BD100313B86F7032C9'; Files = @('lib/engine/chat-commands.js', 'lib/engine/gateway.js', 'lib/engine/peer-mesh.js', 'lib/engine/router.js') }
+    [pscustomobject]@{ Stage = 'DSH-2d'; Pre = 'DSH-2c'; WorkDir = 'dsh2d-work'; Patch = 'patch.diff'; PatchSha = '512252E53A1D0A555F2D892440A3F9EACD552F142BC79F4BA60C3012A05A916A'; Files = @('lib/engine/gateway.js', 'lib/engine/peer-mesh.js', 'lib/engine/router.js') }
+    [pscustomobject]@{ Stage = 'DSH-2e'; Pre = 'DSH-2d'; WorkDir = 'dsh2e-work'; Patch = 'patch.diff'; PatchSha = 'A7E0C95E29916757327A01D61D60B62A33A17148A65B630ED0E8561E158B3024'; Files = @('lib/engine/gateway.js', 'lib/engine/peer-mesh.js', 'lib/engine/router.js') }
+    [pscustomobject]@{ Stage = 'DSH-2f'; Pre = 'DSH-2e'; WorkDir = 'dsh2f-work'; Patch = 'patch.diff'; PatchSha = '851F43D83DABC7569C7D52CBFDB8316A5A4F61E1ED37142264D7913E88F75D33'; Files = @('lib/engine/router.js') }
 )
 
 function Write-Fail {
@@ -167,6 +186,16 @@ function Get-RelativeFullPath {
     return (Join-Path $Root $native)
 }
 
+function Get-Sha256 {
+    param([string]$Path)
+    try {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+    }
+    catch {
+        Write-Fail 2 ("cannot read/hash file: {0}`n  {1}" -f $Path, $_.Exception.Message)
+    }
+}
+
 function Get-StageStatus {
     param([string]$Root, [string]$Stage)
     $expected = $script:Stages[$Stage]
@@ -175,7 +204,7 @@ function Get-StageStatus {
     foreach ($relative in $script:FileList) {
         $want = $expected[$relative]
         $full = Get-RelativeFullPath -Root $Root -Relative $relative
-        $exists = Test-Path -LiteralPath $full -PathType Leaf
+        $exists = Test-Path -LiteralPath $full
         if ($null -eq $want) {
             if ($exists) { $failures.Add("unexpected file present: $relative") }
         }
@@ -183,7 +212,7 @@ function Get-StageStatus {
             $failures.Add("missing file: $relative")
         }
         else {
-            $actual = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
+            $actual = Get-Sha256 -Path $full
             if ($actual -ne $want) {
                 $failures.Add("hash mismatch: $relative`n    expected $want`n    actual   $actual")
             }
@@ -192,62 +221,169 @@ function Get-StageStatus {
     return [pscustomobject]@{ Stage = $Stage; Failures = $failures.ToArray() }
 }
 
-function Invoke-GitApplyReverse {
-    param([string]$Root, [string]$PatchPath, [switch]$Check)
-    $flags = New-Object System.Collections.Generic.List[string]
-    $flags.Add('-c'); $flags.Add('core.autocrlf=false')
-    $flags.Add('apply'); $flags.Add('-p1'); $flags.Add('--whitespace=nowarn'); $flags.Add('-R')
-    if ($Check) { $flags.Add('--check') }
-    $flags.Add($PatchPath)
+function Get-TreeSnapshot {
+    param([string]$Root)
+    $map = @{}
+    $files = @()
+    try {
+        $files = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction Stop)
+    }
+    catch {
+        Write-Fail 2 ("cannot enumerate -Base: {0}`n  {1}" -f $Root, $_.Exception.Message)
+    }
+    foreach ($file in $files) {
+        $relative = $file.FullName.Substring($Root.Length).TrimStart([char[]]@('\', '/'))
+        $relative = $relative -replace '\\', '/'
+        # .git internals are not part of the package and may be touched by git
+        # itself; every other file under -Base must be accounted for.
+        if ($relative -match '(^|/)\.git/') { continue }
+        $map[$relative] = Get-Sha256 -Path $file.FullName
+    }
+    return $map
+}
 
+function Get-TreeDelta {
+    param([hashtable]$Before, [hashtable]$After)
+    $changed = @()
+    foreach ($relative in $After.Keys) {
+        if (-not $Before.ContainsKey($relative)) {
+            $changed += [pscustomobject]@{ Op = 'added'; Path = $relative }
+        }
+        elseif ($Before[$relative] -ne $After[$relative]) {
+            $changed += [pscustomobject]@{ Op = 'modified'; Path = $relative }
+        }
+    }
+    foreach ($relative in $Before.Keys) {
+        if (-not $After.ContainsKey($relative)) {
+            $changed += [pscustomobject]@{ Op = 'deleted'; Path = $relative }
+        }
+    }
+    return @($changed | Sort-Object -Property Path)
+}
+
+function Test-SamePath {
+    param([string]$Left, [string]$Right)
+    try {
+        $l = [System.IO.Path]::GetFullPath($Left).TrimEnd([char[]]@('\', '/'))
+        $r = [System.IO.Path]::GetFullPath($Right).TrimEnd([char[]]@('\', '/'))
+    }
+    catch {
+        return $false
+    }
+    if ($env:OS -eq 'Windows_NT') {
+        return [string]::Equals($l, $r, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+    return [string]::Equals($l, $r, [System.StringComparison]::Ordinal)
+}
+
+function Invoke-Git {
+    param([string]$Root, [string]$Ceiling, [string[]]$Arguments)
+    $savedCeiling = $null
+    $hadCeiling = $false
+    if (Test-Path -LiteralPath Env:GIT_CEILING_DIRECTORIES) {
+        $savedCeiling = $env:GIT_CEILING_DIRECTORIES
+        $hadCeiling = $true
+    }
+    $savedPreference = $ErrorActionPreference
+    $raw = $null
+    $code = -1
+    $env:GIT_CEILING_DIRECTORIES = $Ceiling
+    $ErrorActionPreference = 'Continue'
     Push-Location -LiteralPath $Root
     try {
-        $saved = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            if ($env:OS -eq 'Windows_NT') {
-                $parts = @('git')
-                foreach ($flag in $flags) {
-                    if ($flag -eq $PatchPath) { $parts += ('"' + $flag + '"') }
-                    else { $parts += $flag }
-                }
-                $commandLine = ($parts -join ' ') + ' 2>&1'
-                $raw = & cmd.exe /d /c $commandLine
-            }
-            else {
-                $gitArgs = @()
-                foreach ($flag in $flags) { $gitArgs += $flag }
-                $raw = & git @gitArgs 2>&1
-            }
-            $code = $LASTEXITCODE
-        }
-        finally {
-            $ErrorActionPreference = $saved
-        }
+        $raw = & git @Arguments 2>&1
+        $code = $LASTEXITCODE
     }
     finally {
         Pop-Location
+        $ErrorActionPreference = $savedPreference
+        if ($hadCeiling) { $env:GIT_CEILING_DIRECTORIES = $savedCeiling }
+        else { Remove-Item -LiteralPath Env:GIT_CEILING_DIRECTORIES -ErrorAction SilentlyContinue }
     }
-    $lines = @()
+    $lines = New-Object System.Collections.Generic.List[string]
     if ($null -ne $raw) {
-        foreach ($item in @($raw)) { $lines += ($item | Out-String).TrimEnd() }
+        foreach ($item in @($raw)) {
+            # [string] on an ErrorRecord (PS 5.1 native stderr) yields just the
+            # message, not the "At line ... CategoryInfo" block that Out-String adds.
+            $lines.Add(([string]$item).TrimEnd())
+        }
     }
-    return [pscustomobject]@{ ExitCode = $code; Output = ($lines -join "`n").Trim() }
+    return [pscustomobject]@{ ExitCode = $code; Output = (($lines -join "`n").Trim()) }
+}
+
+function Assert-GitRepoIsolation {
+    param([string]$Root)
+    $parent = Split-Path -Parent $Root
+    if ([string]::IsNullOrEmpty($parent)) { $parent = $Root }
+    $ceiling = $parent.TrimEnd([char[]]@('\', '/'))
+    if ([string]::IsNullOrEmpty($ceiling)) { $ceiling = $parent }
+    $probe = Invoke-Git -Root $Root -Ceiling $ceiling -Arguments @('rev-parse', '--show-toplevel')
+    if ($probe.ExitCode -eq 0) {
+        $top = (($probe.Output -split "`n")[0]).Trim()
+        if (-not (Test-SamePath $top $Root)) {
+            Write-Fail 2 ("git resolved a work tree above -Base:`n    top-level: {0}`n    -Base:     {1}`nrefusing to run: reversing patches here would rewrite files outside -Base. Move the copy out of that work tree, or make -Base itself the repository root." -f $top, $Root)
+        }
+        Write-Host ("git: -Base is a git work tree root ({0}); patches apply inside it." -f $top)
+    }
+    else {
+        Write-Host 'git: no enclosing work tree visible from -Base (good).'
+    }
+    return $ceiling
+}
+
+function Invoke-GitApplyReverse {
+    param([string]$PatchPath, [switch]$Check)
+    $arguments = @(
+        '-c', 'core.autocrlf=false',
+        '-c', 'core.eol=lf',
+        '-c', 'core.symlinks=false',
+        'apply', '-p1', '--whitespace=nowarn', '-R'
+    )
+    if ($Check) { $arguments += '--check' }
+    $arguments += $PatchPath
+    return Invoke-Git -Root $script:BasePath -Ceiling $script:GitCeiling -Arguments $arguments
 }
 
 function Write-CurrentHashes {
-    param([string]$Root, [string]$Stage)
-    $expected = $script:Stages[$Stage]
+    param([string]$Root)
     foreach ($relative in $script:FileList) {
         $full = Get-RelativeFullPath -Root $Root -Relative $relative
-        if (Test-Path -LiteralPath $full -PathType Leaf) {
-            $actual = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
+        if (Test-Path -LiteralPath $full) {
+            $actual = Get-Sha256 -Path $full
         }
         else {
             $actual = '<absent>'
         }
         Write-Host ("  {0,-31} {1}" -f $relative, $actual)
     }
+}
+
+# exit 6 while reversing: the step was partially/fully reversed into -Base.
+function Write-ReverseFailureHint {
+    param([string]$StepStage, [string]$StepPre, [string]$StepWorkDir, [string]$StepPatch)
+    $patchPath = Join-Path (Join-Path $script:BackupPath $StepWorkDir) $StepPatch
+    Write-Host ''
+    Write-Host '==================================================================' -ForegroundColor Yellow
+    Write-Host ("VERIFICATION FAILED after reversing step {0}" -f $StepStage) -ForegroundColor Yellow
+    Write-Host 'The reverse patch was applied to -Base but the result is not the' -ForegroundColor Yellow
+    Write-Host ("expected state {0}: -Base is now PARTIALLY or COMPLETELY modified." -f $StepPre) -ForegroundColor Yellow
+    Write-Host ("Do not assume the checkpoint you started from ({0}) is on disk." -f $StepStage) -ForegroundColor Yellow
+    Write-Host '==================================================================' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host 'Inspect the real state first:'
+    Write-Host ('  pwsh -NoProfile -File <REPO>/tools/verify-install.ps1 -PluginDir "{0}" -Expected {1}' -f $script:BasePath, $StepStage)
+    Write-Host ''
+    Write-Host 'Recovery A (recommended): replace -Base with a clean 1.0.58 copy.'
+    Write-Host '  Copy-Item -Recurse <IM_1_0_58_COPY> <PLUGIN_COPY>'
+    Write-Host ''
+    Write-Host ('Recovery B (only if this reverse applied completely): re-apply step {0} forward,' -f $StepStage)
+    Write-Host 'then re-run the rollback from the same checkpoint:'
+    Write-Host '  Push-Location <PLUGIN_COPY>'
+    Write-Host ('  git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -p1 "{0}"' -f $patchPath)
+    Write-Host '  Pop-Location'
+    Write-Host ('  pwsh -NoProfile -File <REPO>/tools/rollback-patches.ps1 -Base "{0}" -BackupRoot "{1}" -From {2}' -f $script:BasePath, $script:BackupPath, $StepStage)
+    Write-Host ''
+    Write-Host 'If "git apply" rejects the patch, the reverse was only partial: use recovery A.'
 }
 
 # ---------------------------------------------------------------------------
@@ -257,26 +393,31 @@ Write-Host '== rollback-patches: ' -NoNewline
 Write-Host $From -NoNewline
 Write-Host ' -> 1.0.58'
 
-if (-not (Test-Path -LiteralPath $Base -PathType Container)) {
+if (-not (Test-Path -LiteralPath $Base)) {
     Write-Fail 2 "-Base is not a directory: $Base"
 }
-try { $basePath = (Resolve-Path -LiteralPath $Base).Path }
+try { $basePath = (Resolve-Path -LiteralPath $Base).ProviderPath }
 catch { Write-Fail 2 "cannot resolve -Base: $Base" }
-if (-not (Test-Path -LiteralPath $BackupRoot -PathType Container)) {
+if (-not (Test-Path -LiteralPath $BackupRoot)) {
     Write-Fail 2 "-BackupRoot is not a directory: $BackupRoot"
 }
-try { $backupPath = (Resolve-Path -LiteralPath $BackupRoot).Path }
+try { $backupPath = (Resolve-Path -LiteralPath $BackupRoot).ProviderPath }
 catch { Write-Fail 2 "cannot resolve -BackupRoot: $BackupRoot" }
-if (-not (Test-Path -LiteralPath (Join-Path $basePath 'lib/index.js') -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath (Join-Path $basePath 'lib/index.js'))) {
     Write-Fail 2 "-Base does not look like an im-connect package (missing lib/index.js): $basePath"
 }
+
+$script:BasePath = $basePath
+$script:BackupPath = $backupPath
 
 $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue
 if ($null -eq $git) {
     Write-Host 'git was not found on PATH. Install Git for Windows (or portable git) and re-run.' -ForegroundColor Red
-    Write-Host 'Manual fallback: cd <PLUGIN_COPY>; git -c core.autocrlf=false apply -R -p1 <patch> (reverse order).'
+    Write-Host 'Manual fallback (bash / Git Bash): cd <PLUGIN_COPY>; git -c core.autocrlf=false -c core.eol=lf apply -R -p1 <patch> (reverse order).'
     exit 4
 }
+Write-Host ("git: {0}" -f $git.Source)
+$script:GitCeiling = Assert-GitRepoIsolation -Root $basePath
 
 $current = Get-StageStatus -Root $basePath -Stage $From
 if ($current.Failures.Count -gt 0) {
@@ -286,7 +427,7 @@ if ($current.Failures.Count -gt 0) {
         foreach ($failure in $current.Failures) { Write-Host "  $failure" -ForegroundColor Red }
         Write-Host ''
         Write-Host 'Hash details:'
-        Write-CurrentHashes -Root $basePath -Stage $From
+        Write-CurrentHashes -Root $basePath
         Write-Fail 3 "pass -From with the real checkpoint, restore a copy, or use -Force."
     }
     Write-Host 'WARNING: -Force is set; current-state check skipped.' -ForegroundColor Yellow
@@ -303,48 +444,97 @@ else { $forward = @($script:Steps[1..$fromIndex]) }
 $reverse = @()
 for ($i = $forward.Count - 1; $i -ge 0; $i--) { $reverse += $forward[$i] }
 
+$skipChecksum = ($SkipPatchChecksum -or $Force)
+
+# Patch-file checksum preflight, before the first reverse apply.
+$patchRows = New-Object System.Collections.Generic.List[object]
+foreach ($step in $reverse) {
+    $patchPath = Join-Path (Join-Path $backupPath $step.WorkDir) $step.Patch
+    if (-not (Test-Path -LiteralPath $patchPath)) {
+        Write-Host ''
+        Write-Fail 2 "patch file not found: $patchPath"
+    }
+    $patchRows.Add([pscustomobject]@{
+        Step = $step
+        Path = $patchPath
+        Sha = Get-Sha256 -Path $patchPath
+        Ok = $false
+    })
+}
+
+$shaMismatches = @()
+foreach ($row in $patchRows) {
+    $row.Ok = ($row.Sha -eq $row.Step.PatchSha)
+    if (-not $row.Ok) { $shaMismatches += $row }
+}
+
+if ($shaMismatches.Count -gt 0) {
+    Write-Host ''
+    if (-not $skipChecksum) {
+        Write-Host 'Patch checksum mismatch (fail-closed; nothing was applied):' -ForegroundColor Red
+        foreach ($row in $shaMismatches) {
+            Write-Host ("  {0}/{1}" -f $row.Step.WorkDir, $row.Step.Patch)
+            Write-Host ("    expected {0}" -f $row.Step.PatchSha)
+            Write-Host ("    actual   {0}" -f $row.Sha)
+        }
+        Write-Fail 2 'a patch that differs from the measured artifact may modify files outside the tracked set. Re-acquire the original patch (MIGRATION.md 1.1), or for local debugging only pass -SkipPatchChecksum (or -Force).'
+    }
+    Write-Host 'WARNING: patch checksum mismatch IGNORED because -SkipPatchChecksum/-Force was passed:' -ForegroundColor Yellow
+    foreach ($row in $shaMismatches) {
+        Write-Host ("  {0}/{1}" -f $row.Step.WorkDir, $row.Step.Patch)
+        Write-Host ("    expected {0}" -f $row.Step.PatchSha)
+        Write-Host ("    actual   {0}" -f $row.Sha)
+    }
+    Write-Host '         Debugging only. The per-step "no unexpected files" check stays active.' -ForegroundColor Yellow
+}
+
 Write-Host ''
 Write-Host ("Plan: {0} reverse step(s)" -f $reverse.Count)
 
 $stepNumber = 0
-foreach ($step in $reverse) {
+foreach ($row in $patchRows) {
     $stepNumber++
-    $patchPath = Join-Path (Join-Path $backupPath $step.WorkDir) $step.Patch
-    if (-not (Test-Path -LiteralPath $patchPath -PathType Leaf)) {
-        Write-Fail 2 "patch file not found: $patchPath"
-    }
-    $patchSha = (Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash
-    $shaMark = 'OK'
-    if ($patchSha -ne $step.PatchSha) {
-        $shaMark = 'MISMATCH'
-        if ($StrictPatchChecksum) {
-            Write-Fail 2 "patch checksum mismatch: $patchPath (expected $($step.PatchSha), actual $patchSha)"
-        }
-    }
-    Write-Host ("  [{0}/{1}] -{2}  <- {3}/{4}  [{5}]" -f $stepNumber, $reverse.Count, $step.Stage, $step.WorkDir, $step.Patch, $shaMark)
-    if ($shaMark -eq 'MISMATCH') {
-        Write-Host '         WARNING: patch file differs from the measured artifact.' -ForegroundColor Yellow
-    }
+    $step = $row.Step
+    $mark = 'OK'
+    if (-not $row.Ok) { $mark = 'MISMATCH-SKIPPED' }
+    Write-Host ("  [{0}/{1}] -{2}  <- {3}/{4}" -f $stepNumber, $reverse.Count, $step.Stage, $step.WorkDir, $step.Patch)
+    Write-Host ("         patch sha256: {0} [{1}]" -f $row.Sha, $mark)
+    Write-Host ("         may touch: {0}" -f ($step.Files -join ', '))
 
     if (-not $DryRun) {
-        $check = Invoke-GitApplyReverse -Root $basePath -PatchPath $patchPath -Check
+        $check = Invoke-GitApplyReverse -PatchPath $row.Path -Check
         if ($check.ExitCode -ne 0) {
             if ($check.Output) { Write-Host $check.Output -ForegroundColor Red }
-            Write-Fail 5 "git apply -R --check rejected $($step.Stage) (exit $($check.ExitCode))."
+            Write-Fail 5 "git apply -R --check rejected $($step.Stage) (exit $($check.ExitCode)); nothing was modified."
         }
-        $apply = Invoke-GitApplyReverse -Root $basePath -PatchPath $patchPath
+
+        $before = Get-TreeSnapshot -Root $basePath
+        $apply = Invoke-GitApplyReverse -PatchPath $row.Path
         if ($apply.ExitCode -ne 0) {
             if ($apply.Output) { Write-Host $apply.Output -ForegroundColor Red }
-            Write-Fail 5 "git apply -R failed for $($step.Stage) (exit $($apply.ExitCode))."
+            Write-Fail 5 "git apply -R failed for $($step.Stage) (exit $($apply.ExitCode)); nothing was modified."
         }
+        $after = Get-TreeSnapshot -Root $basePath
+
         $status = Get-StageStatus -Root $basePath -Stage $step.Pre
-        if ($status.Failures.Count -gt 0) {
+        $delta = @(Get-TreeDelta -Before $before -After $after)
+        $unexpected = @()
+        foreach ($entry in $delta) {
+            if ($step.Files -notcontains $entry.Path) {
+                $unexpected += [pscustomobject]@{ Op = $entry.Op; Path = $entry.Path }
+            }
+        }
+        if ($status.Failures.Count -gt 0 -or $unexpected.Count -gt 0) {
             Write-Host ''
             Write-Host ("Post-step verification failed; expected state {0}:" -f $step.Pre) -ForegroundColor Red
             foreach ($failure in $status.Failures) { Write-Host "  $failure" -ForegroundColor Red }
-            Write-Fail 6 "hash verification failed after reversing $($step.Stage)."
+            foreach ($entry in $unexpected) {
+                Write-Host ("  unexpected change outside -{0}: {1} {2}" -f $step.Stage, $entry.Op, $entry.Path) -ForegroundColor Red
+            }
+            Write-ReverseFailureHint -StepStage $step.Stage -StepPre $step.Pre -StepWorkDir $step.WorkDir -StepPatch $step.Patch
+            Write-Fail 6 "verification failed after reversing $($step.Stage); -Base is not at $($step.Pre)."
         }
-        Write-Host ("         reverse ok; 6/6 file hashes match {0}" -f $step.Pre) -ForegroundColor Green
+        Write-Host ("         reverse ok; 6/6 file hashes match {0}; {1} file(s) changed, all expected" -f $step.Pre, $delta.Count) -ForegroundColor Green
     }
 }
 
@@ -356,8 +546,12 @@ if ($DryRun) {
 
 $final = Get-StageStatus -Root $basePath -Stage '1.0.58'
 if ($final.Failures.Count -gt 0) {
+    Write-Host ''
     Write-Host 'Final baseline verification failed:' -ForegroundColor Red
     foreach ($failure in $final.Failures) { Write-Host "  $failure" -ForegroundColor Red }
+    Write-Host ''
+    Write-Host 'The reverse chain completed but -Base is not byte-identical to 1.0.58.'
+    Write-Host 'Restore -Base from a pristine 1.0.58 copy instead of patching it further.'
     exit 6
 }
 
@@ -366,11 +560,14 @@ Write-Host 'Rollback complete: pristine 1.0.58 hashes verified; lib/engine/peer-
 Write-Host ''
 Write-Host 'Manual follow-up (state is never deleted by this script):'
 Write-Host '  1. Restart DSH so the old plugin code is loaded.'
-Write-Host '  2. auto_relay_enabled is forced back to false when the plugin loads;'
-Write-Host '     running /relay off before rollback is still recommended.'
+Write-Host '  2. 1.0.58 does not read peer-mesh-state.json: it does NOT load the file'
+Write-Host '     and it does NOT rewrite auto_relay_enabled to false by itself.'
+Write-Host '     Run /relay off (and /relay reset per peer chat) BEFORE rolling back;'
+Write-Host '     otherwise the stale state file stays on disk until you delete it.'
 Write-Host '  3. State lives under <DSH_STATE_DIR> (next to the plugin state):'
-Write-Host '       peer-mesh.json   relay roster/config; delete only if you intend to drop relay configuration'
-Write-Host '       sessions.json    peer records and history:<old> entries; old code can read it,'
-Write-Host '                        but peer sessions become visible as ordinary sessions'
+Write-Host '       peer-mesh.json        relay roster/config; delete only if you intend to drop relay configuration'
+Write-Host '       peer-mesh-state.json  runtime flags; delete it (or set auto_relay_enabled=false) after rollback'
+Write-Host '       sessions.json         peer records and history:<old> entries; old code can read it,'
+Write-Host '                             but peer sessions become visible as ordinary sessions'
 Write-Host '     Preferred order: /relay reset for each peer chat while DSH-2f is still loaded, then roll back.'
 exit 0

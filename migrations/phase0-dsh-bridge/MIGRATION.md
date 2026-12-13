@@ -20,8 +20,8 @@
    - `a2d-work/patch-full-vs-baseline.diff`：A2 群史检查点，只改 `feishu.js` 与 `gateway.js`，**不产生 `peer-mesh.js`**；它是历史检查点，不能接 DSH-2 链（实测在 A2 状态上 `git apply dsh2-work/patch.diff` 报 `lib/engine/peer-mesh.js: No such file or directory`）。
 3. **行尾**：所有被补丁的 `lib/*.js` 与所有 `patch.diff` 都是 **LF、无 BOM**。必须使用 `git -c core.autocrlf=false apply -p1`；Windows 全局 `core.autocrlf=true` 会改写行尾并让后续补丁拒绝应用。
 4. **配置不在插件目录里**：DSH-2 / DSH-2b 还改了 `<PROFILE_DIR>/cordis.patch.yml` 与 `<IM_GROUP_PRESET_DIR>/cordis.patch.yml`。这两个文件无法由插件目录补丁重放，需按 §2.5 单独处理；桌面配置后来被其它工作改过，**不要拿旧哈希盲目覆盖**。
-5. **回滚**：按相反顺序 `git apply -R -p1` 回到 1.0.58（`peer-mesh.js` 会被删除），重启 DSH，`auto_relay_enabled` 在加载时强制回落 `false`；state 文件不自动删除，见 §3。
-6. **离线证据**：A2 58/58、DSH-1 74/74、DSH-2f 83/83；真机基线 2026-12-13 只完成 C-1 与场景 A 首轮，B / C-2 未跑完（§5）。
+5. **回滚**：按相反顺序 `git apply -R -p1` 回到 1.0.58（`peer-mesh.js` 会被删除），重启 DSH。注意 **1.0.58 不认识 `peer-mesh-state.json`**：既不加载它，也**不会**把 `auto_relay_enabled` 写回 `false`——回滚前先 `/relay off`（已开接力的群再 `/relay reset`）；state 文件不自动删除，见 §3。
+6. **离线证据**：A2 58/58、DSH-1 74/74、DSH-2f 83/83。**真机证据**：2026-12-13 双端四段实测（C-1 / A 重测 / B / C-2）与主人可写会话回归全部通过（§5.2）。
 
 ---
 
@@ -136,8 +136,10 @@
 
 1. 一份 **pristine 1.0.58 副本**（`<IM_1_0_58_COPY>`）：从安装目录在打补丁前复制，或从私有备份复制。必须是完整包（至少包含 `lib/`、`package.json`）。
 2. 补丁根目录 `<DSH_BACKUP_DIR>`，包含 §1.1 的 `*-work` 子目录。
-3. `git` 在 PATH 上（Windows 建议 Git for Windows）。脚本会检测；没有 git 时会打印 `patch -p1` 的手工替代方案。
+3. `git` 在 PATH 上（Windows 建议 Git for Windows）。脚本会检测；没有 git 时会打印 `patch -p1 --binary` 的手工替代方案。
 4. **不要在安装目录上直接试**：先复制到临时目录重放、验哈希，再替换/覆盖安装目录。
+5. **不要放在另一个 git 仓库的工作树里**：脚本在调用 git 前把 `GIT_CEILING_DIRECTORIES` 设到 `-Base` 的父目录，并在 `git rev-parse --show-toplevel` 仍解析出「不等于 `-Base`」的工作树时直接 exit 2。原因：git 在仓库子目录里会把补丁路径按仓库根解释（实测在外层仓库子目录中 `git apply --check` 会 exit 0 但什么都不写）。
+6. **补丁 sha256 默认 fail-closed**：任何一份补丁与 §1.1 的哈希不符，脚本在第一次 apply 之前 exit 2、一个字节都不写。只有本地调试才用 `-SkipPatchChecksum`（或 `-Force`，它同时跳过基线检查）。
 
 ### 2.2 推荐命令（脚本）
 
@@ -159,7 +161,7 @@ pwsh -NoProfile -File ./tools/verify-install.ps1 `
 
 `-To` 可取：`A2`、`DSH-1c`、`DSH-2`、`DSH-2b`、`DSH-2c`、`DSH-2d`、`DSH-2e`、`DSH-2f`（默认）。`A2` 是终态检查点，不能继续；要做 DSH-2 链请从 pristine 副本改用 `-To DSH-1c` 起步。
 
-脚本失败时的退出码：`2` 参数/路径/补丁缺失，`3` Base 不是 pristine 1.0.58，`4` 无 git，`5` 补丁被拒，`6` 打完哈希不符。失败即停，并打印回滚提示（§3）。
+脚本失败时的退出码：`2` 参数/路径/补丁缺失、**补丁 sha256 不符（默认 fail-closed）**、**`-Base` 之上解析出外来 git 工作树**；`3` Base 不是 pristine 1.0.58；`4` 无 git；`5` 补丁被拒（`git apply` 全或无，磁盘未改）；`6` 打完校验失败（6 文件哈希不符，或改了清单外文件——**磁盘已被该步修改**）。失败即停：`5` 打印回滚提示（§3），`6` 按 §2.7 恢复。
 
 ### 2.3 手工等价命令
 
@@ -167,16 +169,18 @@ pwsh -NoProfile -File ./tools/verify-install.ps1 `
 $base = '<TEMP_DIR>\im-connect-replay'
 Push-Location $base
 
-git -c core.autocrlf=false apply -p1 <DSH_BACKUP_DIR>\dsh1c-work\patch-full-vs-baseline.diff
-git -c core.autocrlf=false apply -p1 <DSH_BACKUP_DIR>\dsh2-work\patch.diff
-git -c core.autocrlf=false apply -p1 <DSH_BACKUP_DIR>\dsh2b-work\patch.diff
-git -c core.autocrlf=false apply -p1 <DSH_BACKUP_DIR>\dsh2c-work\patch.diff
-git -c core.autocrlf=false apply -p1 <DSH_BACKUP_DIR>\dsh2d-work\patch.diff
-git -c core.autocrlf=false apply -p1 <DSH_BACKUP_DIR>\dsh2e-work\patch.diff
-git -c core.autocrlf=false apply -p1 <DSH_BACKUP_DIR>\dsh2f-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -p1 <DSH_BACKUP_DIR>\dsh1c-work\patch-full-vs-baseline.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -p1 <DSH_BACKUP_DIR>\dsh2-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -p1 <DSH_BACKUP_DIR>\dsh2b-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -p1 <DSH_BACKUP_DIR>\dsh2c-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -p1 <DSH_BACKUP_DIR>\dsh2d-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -p1 <DSH_BACKUP_DIR>\dsh2e-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -p1 <DSH_BACKUP_DIR>\dsh2f-work\patch.diff
 
 Pop-Location
 ```
+
+> 手工命令**不会**做补丁 sha256 校验、`GIT_CEILING_DIRECTORIES` 隔离和「清单外文件」检查；这些是脚本独有的门。手工路径请自己确认补丁哈希（§1.1）并把副本放在任何 git 仓库之外。
 
 每步之后应满足 §1.2 的“后”哈希；全部完成后满足 §1.3。
 
@@ -219,6 +223,27 @@ DSH-2 / DSH-2b 还改了宿主配置，**不在 `<IM_INSTALL_DIR>` 内**，`repl
 - `dsh2-work/patch.diff` 的 `diff --git` 行有一个历史遗留的目标前缀（`b/post/lib/...`），但 `---` / `+++` 行是规范的 `a/lib/...`、`b/lib/...`。`git apply -p1` 以 `---/+++` 为准，实测可正常应用；**不要手工改补丁头**，否则会改变补丁哈希。
 - 如果补丁被编辑器/邮件客户端转成 CRLF，`git apply` 会以 `patch does not apply` 拒绝；用 `file` / 字节计数确认 `CRLF=0` 后重取原始补丁。
 
+### 2.7 失败与恢复（exit 5 / exit 6）
+
+`git apply` 是**全或无**：`exit 5`（`--check` 或 apply 被拒）时补丁一个字节都没写进 `-Base`，直接按 §3 从上一个检查点回滚，或换一份干净副本。
+
+`exit 6` 完全不同：该步补丁已经写进 `-Base`（完整或部分），只是没过校验（6 文件哈希不符，或出现「清单外文件被改」）。**不要**再按“上一个检查点”回滚——磁盘不在那个检查点上。两条恢复路径：
+
+1. **推荐：整包恢复**。用 `<IM_1_0_58_COPY>` 重新覆盖 `-Base`，再按 §2.2 重放。这是唯一不依赖“这一步补丁是否完整应用”的确定路径。
+2. **仅当确认该步补丁已完整 apply**：先反向撤销该步补丁，再按 `-From <上一步>` 回滚：
+
+   ```powershell
+   Push-Location <PLUGIN_COPY>
+   git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1 <DSH_BACKUP_DIR>\<step>-work\<patch>
+   Pop-Location
+   # 上一步若是 1.0.58：verify-install -Expected 1.0.58 即可，无需再回滚
+   pwsh -NoProfile -File ./tools/rollback-patches.ps1 -Base <PLUGIN_COPY> -BackupRoot <DSH_BACKUP_DIR> -From <上一步>
+   ```
+
+   若 `git apply -R` 报错，说明该步只应用了一部分 → 回到路径 1。
+
+脚本在 `exit 6` 时会把上面两条路径、实际补丁路径和 `verify-install` 自查命令一起打印；如果输出里出现 `unexpected change outside ...`，说明补丁（或 `-SkipPatchChecksum` 放行的篡改补丁）动了 6 文件清单以外的文件，同样按本节恢复并核对补丁 sha256。
+
 ---
 
 ## 3. 回滚
@@ -228,7 +253,7 @@ DSH-2 / DSH-2b 还改了宿主配置，**不在 `<IM_INSTALL_DIR>` 内**，`repl
 1. **先在 DSH-2f 运行时收尾**：对每个已开启接力的群执行 `/relay reset`（只读会话记录会被清理；归档由宿主处理），再 `/relay off`。
 2. **反向回放补丁**（脚本或手工），从当前检查点回到 1.0.58。
 3. **重启 DSH**，让旧代码加载。
-4. **确认状态回落**：`auto_relay_enabled` 在插件启动时被强制写回 `false`；`peer_stop_received` 等运行态按旧格式忽略/重置。
+4. **确认状态回落**：1.0.58 **不读** `peer-mesh-state.json`，因此不会把 `auto_relay_enabled` 写回 `false`，`peer_stop_received` 等运行态也不会被旧代码解释。**回滚前**必须 `/relay off`（已开接力的群先 `/relay reset`）；已经回滚了的话，手工删掉该文件或把 `auto_relay_enabled` 改成 `false`。
 5. **按需清理 state**（不自动做，见 §3.3）。
 
 ```powershell
@@ -238,19 +263,19 @@ pwsh -NoProfile -File ./tools/rollback-patches.ps1 `
   -From DSH-2f
 ```
 
-脚本会逐步执行 `git -c core.autocrlf=false apply -R -p1`，每一步校验“前一个检查点”的 6 文件哈希，最后要求 `lib/engine/peer-mesh.js` **不存在**且其余 5 文件等于 1.0.58 哈希。
+脚本会逐步执行 `git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1`，每一步校验“前一个检查点”的 6 文件哈希，并检查这一步只动了它自己该动的文件；最后要求 `lib/engine/peer-mesh.js` **不存在**且其余 5 文件等于 1.0.58 哈希。反向期间 `exit 6` 的恢复口径见 §2.7（同样不假设“上一步在磁盘上”）。
 
 ### 3.2 手工等价命令（反向顺序）
 
 ```powershell
 Push-Location <PLUGIN_DIR>
-git -c core.autocrlf=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2f-work\patch.diff
-git -c core.autocrlf=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2e-work\patch.diff
-git -c core.autocrlf=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2d-work\patch.diff
-git -c core.autocrlf=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2c-work\patch.diff
-git -c core.autocrlf=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2b-work\patch.diff
-git -c core.autocrlf=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2-work\patch.diff
-git -c core.autocrlf=false apply -R -p1 <DSH_BACKUP_DIR>\dsh1c-work\patch-full-vs-baseline.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2f-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2e-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2d-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2c-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2b-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1 <DSH_BACKUP_DIR>\dsh2-work\patch.diff
+git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false apply -R -p1 <DSH_BACKUP_DIR>\dsh1c-work\patch-full-vs-baseline.diff
 Pop-Location
 ```
 
@@ -263,7 +288,7 @@ A2 检查点的回滚只有一步：`git apply -R -p1 a2d-work/patch-full-vs-bas
 | 文件 | 内容 | 回滚时怎么处理 |
 | --- | --- | --- |
 | `peer-mesh.json` | 接力名册/配置：`schema_version`、`self_app_id`、`peers[]`、`chat_overrides[]`、`peer_session` | **保留**可让旧代码忽略它；要彻底复位就删除（会丢失名册，需要重新配置）。删除前确认没有其它进程在读。 |
-| `peer-mesh-state.json` | 运行态：`auto_relay_enabled`、`peer_stop_received`、`local_turn_count`、`last_peer_turn` | 可删除；即使保留，加载时也会强制 `auto_relay_enabled=false`。 |
+| `peer-mesh-state.json` | 运行态：`auto_relay_enabled`、`peer_stop_received`、`local_turn_count`、`last_peer_turn` | **1.0.58 不加载它，也不会自动写回 `auto=false`**。回滚前先 `/relay off`；已经回滚则删除该文件（或手工把 `auto_relay_enabled` 改成 `false`）。 |
 | `sessions.json` | 会话绑定，含 `history:<old>` 归档记录 | 旧代码能读；但 `role=peer` 的记录在 1.0.58 里没有特殊过滤，会作为普通会话出现在 `/sessions`。建议先 `/relay reset` 再回滚，或回滚后手工清理。 |
 | `seen.json` / `deferred-delivery.json` | 入站去重 / 待补发 | 与补丁无关，保留。 |
 | `gateway.log` | 运行日志 | 可能含真实 chat/app id；不要提交到公开位置。 |
@@ -334,23 +359,44 @@ pwsh -NoProfile -File ./tools/verify-install.ps1 -PluginDir <PLUGIN_DIR> -Expect
 
 83 条 = DSH-2e 基线 77 条 + 新增 6 条（F1–F6：归档重建、live 先释放、reset 归档兜底、非归档仍拒绝、权限写失败、guard 缺失）。
 
-### 5.2 真机基线（2026-12-13，仅完成部分）
+### 5.2 真机基线（2026-12-13，双端四段实测）
 
-- **C-1 门控静默**：通过（`auto=false` 时 Peer @ 零提交/零回复/零计数）。
-- **场景 A 首轮**：Peer 回合提交 → 只读会话回复 → 结尾 `[DONE]` → `card_report`、auto 回落、计数 0。协议行为正确。
-- **暴露的缺陷（提示词层）**：回复一边反问、一边在结尾输出 `[DONE]`，导致“还在问问题却结束接力”。这是提示词/边界说明问题，不是补丁重放问题；进入 Phase 1 前后需要修，验收时不要把它误判为协议失败。
-- **B / C-2 未跑完**：真机证据不完整，Phase 1 前需补。
+> 全程脱敏：只保留时间戳、计数器与日志/会话记录里的原文片段，不含任何真实 `open_id` / `chat_id` / `app_id`。
+
+| 段 | 场景 | 结果 | 证据（脱敏） |
+| --- | --- | --- | --- |
+| 1 | **C-1 门控静默** | ✅ `auto=false` 时对端真 @ 被静默拦截：零提交、零回复、零计数 | `gateway.log` 2026-12-13T08:04:57 `auto_relay_enabled=false，Peer 回合未提交` |
+| 2 | **A 重测（接力主链）** | ✅ 2 轮 `text_relay`；`peer_turn=1` 对账一致；结尾 `[DONE]` 转 `card_report` 收尾，auto 回落 | peer 会话 turn 1–3；`local_turn_count=2`、`last_peer_turn=1` |
+| 3 | **B 跨端急停/恢复 + 去重口径** | ✅ 停火帧跨端生效、恢复后接力继续；持久化去重口径双向对齐 | peer 会话 turn 4–6 |
+| 4 | **C-2 只读红线 + 熔断** | ✅ 金丝雀向量 #1/#2 被工具面与 guard **双层拦截**；零写盘、零 exec；`2/2` 熔断后以 card 收尾 | peer 会话 turn 7–8 |
+| 5 | **主人可写会话回归** | ✅ 正常：peer 只读边界未波及主人会话的写能力 | 主人会话回归 |
+
+**仍然暴露的缺陷（不掩盖）**：
+
+- **提示词/人格层**：场景 A 重测仍偶发“一边反问、一边在结尾输出 `[DONE]`”，导致“还在问问题却结束接力”。协议链路本身正确（`[DONE]` → `card_report`、auto 回落、计数对账一致），属于 persona/边界说明问题；已列入 Phase 1 退出清单（§5.4），验收时不要把它误判为协议失败。
+- **归档自愈的遗留边角**（adopted/synthetic 记录）与 **DSH-2 R4/R3/R1/B1 hardening** 同列 §5.4。
 
 ### 5.3 剩余风险
 
-1. **DSH-2f 后未真机重启**：83/83 来自离线 mock 宿主；真实 `archivedSessionIds` 形状、`agents.create` 归档后行为、权限投影时序仍需重启后复测。
+1. **归档重建的真实宿主时序未复测**：83/83 来自离线 mock 宿主；真实 `archivedSessionIds` 形状、`agents.create` 归档后行为、权限投影时序仍缺自动化证据（`PARITY.md` #20 / §3.3）。
 2. **平台/宿主版本漂移**：补丁锚定 `1.0.58` 的 `lib`；npm 升级会覆盖 `node_modules`，必须按本文重放。升级后先 `verify-install.ps1 -Expected 1.0.58` 确认基线，再重放。
 3. **配置漂移**：桌面 profile 已被其它工作改动；迁移时以语义为准（§2.5），不要按旧哈希回滚配置。
 4. **peer 会话在旧代码下的可见性**：回滚后若保留 `sessions.json`，`role=peer` 记录会作为普通会话出现在 `/sessions`；建议先 `/relay reset`（§3.3）。
 5. **adopted/synthetic peer**：宿主归档后无法重建，需人工清理；这是刻意 fail-closed，不是 bug。
 6. **单进程假设**：同一 profile 的多进程并发不在保证范围；不要在 DSH 运行时对安装目录做半套重放。
 7. **诊断 API / 长连接重连**：本次补丁未改这些模块，也没有针对它们的自动化用例；属于“未改动 + 上游行为”，Phase 1 自研渠道层需要自己的回归（见 `PARITY.md`）。
-8. **提示词缺陷**：见 §5.2；属于行为层，修复后需要重跑真机 A/B/C。
+8. **`/relay` 未 @ 也能触发**：`handlePeerMeshInbound` 在通用 access 判定之前处理 `/relay`，自身不校验 mention；当前只有渠道层 `addressed` 标记（对普通会话生效）。Phase 1 必须在 Core 命令层加 @ 门禁（`PARITY.md` #27），并补「无串台」用例。
+9. **提示词缺陷**：见 §5.2；属于行为层，修复后需要重跑真机 A/B/C。
+
+### 5.4 Phase 1 退出清单（已知项，不掩盖）
+
+以下问题在 Phase 0 已确认存在，但不在本阶段修；随 Phase 1 的 D1 接线一并收口：
+
+1. **归档自愈遗留边角**：adopted / synthetic peer 归档后仍 fail-closed（`PARITY.md` #25）；真实宿主归档时序无自动化证据（#20）；DSH-2f 的“一行重建日志”没有断言。
+2. **反问 + `[DONE]` persona 缺陷**：协议链路正确，人格/提示词层需修掉或明确降级口径（§5.2）。
+3. **DSH-2 遗留 R4 / R3 / R1 / B1 hardening**：DSH-2 各轮审计记录的加固项，随 Phase 1 D1 接线一并处理。
+4. **`/relay` @ 门禁**（`PARITY.md` #27）：现状未 @ 也执行，Phase 1 必须在 Core 命令层强制并补「无串台」验收用例。
+5. **`DedupStore` 三态**（`PARITY.md` #29）：现有 `seen-store` 单态，Phase 1 端口要求 `inflight/done/aborted` + `fsync` + 键固定 `chat_id+message_id`。
 
 ---
 
@@ -360,8 +406,8 @@ pwsh -NoProfile -File ./tools/verify-install.ps1 -PluginDir <PLUGIN_DIR> -Expect
 | --- | --- |
 | `MIGRATION.md` | 本文：基线、补丁链、重放/回滚、会话连续性、风险 |
 | `PARITY.md` | 能力面 × 处置 × 回归证据；Phase 0 签字门 |
-| `tools/replay-patches.ps1` | 零依赖重放；每步哈希校验；失败即停并打印回滚提示 |
-| `tools/rollback-patches.ps1` | 反向回放；最终校验 1.0.58 |
+| `tools/replay-patches.ps1` | 零依赖重放；补丁 sha256 默认 fail-closed；每步校验 6 文件哈希 + 是否动了清单外文件；失败即停并按 `exit 5` / `exit 6` 给恢复路径 |
+| `tools/rollback-patches.ps1` | 反向回放；同样的 fail-closed 校验；最终校验 1.0.58 |
 | `tools/verify-install.ps1` | 对给定插件目录校验 6 文件哈希；退出码 0/1/2 |
 | `README.md` | 脚本用法、占位符、平台注意事项 |
 | `SELFTEST.md` | 本次完整重放/回滚/校验的实测记录 |
@@ -373,5 +419,6 @@ pwsh -NoProfile -File ./tools/verify-install.ps1 -PluginDir <PLUGIN_DIR> -Expect
 ## 7. 脱敏与许可
 
 - 本文与同目录脚本已做脱敏自检：不包含本机用户名、任何绝对个人路径、真实平台标识值或密钥值；所有路径示例均为占位符。
+- 真机证据（§5.2）只保留脱敏后的时间戳、计数器与日志/会话记录原文片段；不含真实 `open_id` / `chat_id` / `app_id`。
 - 补丁是对 Apache-2.0 包 `@michengai/dsh-im-connect@1.0.58` 的本地 diff，仅用于互操作与迁移记录；不在本仓库分发上游源码。若后续把 diff 纳入仓库，需保留上游 LICENSE / NOTICE 与归属说明（RFC-003 §4 的许可口径）。
 - 状态文件与日志（`sessions.json`、`seen.json`、`gateway.log` 等）可能含真实聊天/应用标识，**不得**提交。

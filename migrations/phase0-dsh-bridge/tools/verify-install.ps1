@@ -139,12 +139,22 @@ function Get-RelativeFullPath {
     return (Join-Path $Root $native)
 }
 
-if (-not (Test-Path -LiteralPath $PluginDir -PathType Container)) {
+function Get-Sha256 {
+    param([string]$Path)
+    try {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+    }
+    catch {
+        Write-Fail 2 ("cannot read/hash file: {0}`n  {1}" -f $Path, $_.Exception.Message)
+    }
+}
+
+if (-not (Test-Path -LiteralPath $PluginDir)) {
     Write-Fail 2 "-PluginDir is not a directory: $PluginDir"
 }
-try { $root = (Resolve-Path -LiteralPath $PluginDir).Path }
+try { $root = (Resolve-Path -LiteralPath $PluginDir).ProviderPath }
 catch { Write-Fail 2 "cannot resolve -PluginDir: $PluginDir" }
-if (-not (Test-Path -LiteralPath (Join-Path $root 'lib/index.js') -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath (Join-Path $root 'lib/index.js'))) {
     Write-Fail 2 "-PluginDir does not look like an im-connect package (missing lib/index.js): $root"
 }
 
@@ -155,13 +165,13 @@ $allOk = $true
 foreach ($relative in $script:FileList) {
     $want = $expectedTable[$relative]
     $full = Get-RelativeFullPath -Root $root -Relative $relative
-    $exists = Test-Path -LiteralPath $full -PathType Leaf
+    $exists = Test-Path -LiteralPath $full
     $actual = $null
     $status = 'OK'
 
     if ($null -eq $want) {
         if ($exists) {
-            $actual = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
+            $actual = Get-Sha256 -Path $full
             $status = 'UNEXPECTED'
         }
         else {
@@ -172,7 +182,7 @@ foreach ($relative in $script:FileList) {
         $status = 'MISSING'
     }
     else {
-        $actual = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
+        $actual = Get-Sha256 -Path $full
         if ($actual -ne $want) { $status = 'MISMATCH' }
     }
 
@@ -187,9 +197,9 @@ foreach ($relative in $script:FileList) {
 
 $pkgInfo = $null
 $pkgPath = Join-Path $root 'package.json'
-if (Test-Path -LiteralPath $pkgPath -PathType Leaf) {
+if (Test-Path -LiteralPath $pkgPath) {
     try {
-        $pkg = Get-Content -LiteralPath $pkgPath -Raw | ConvertFrom-Json
+        $pkg = Get-Content -LiteralPath $pkgPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $pkgInfo = [pscustomobject]@{ name = $pkg.name; version = $pkg.version }
     }
     catch { $pkgInfo = $null }
