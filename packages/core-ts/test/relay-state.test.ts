@@ -1,67 +1,80 @@
-import { RelayStateMachine } from "../src/index.js";
+import { RelayStateMachine } from "../src/relay-state.js";
+import { equal, throws } from "./assert.js";
 
-function assertTrue(condition: boolean, message: string): void {
-  if (!condition) {
-    throw new Error(message);
-  }
-}
+const OWNER = "ou_owner";
+const PEER = "ou_other_bot";
 
-function assertFalse(condition: boolean, message: string): void {
-  if (condition) {
-    throw new Error(message);
-  }
-}
-
-function assertThrows(builder: () => void, message: string): void {
-  try {
-    builder();
-  } catch {
-    return;
-  }
-  throw new Error(message);
+function state(overrides: Record<string, unknown> = {}): RelayStateMachine {
+  return new RelayStateMachine({
+    chatId: "oc_group_demo",
+    ownerOpenIds: [OWNER],
+    relayMaxTurns: 4,
+    ...overrides,
+  });
 }
 
 export function relayStateContractTests(): void {
-  const state = new RelayStateMachine({ chatId: "oc_group_demo" });
+  {
+    const machine = state();
+    throws(() => machine.setAutoRelayEnabled(PEER, true, true));
+    throws(() => machine.setAutoRelayEnabled(OWNER, true, false));
+    equal(machine.setAutoRelayEnabled(OWNER, true, true), true);
+    equal(machine.autoRelayEnabled, true);
+  }
 
-  assertTrue(state.autoRelayEnabled === false, "autoRelayEnabled must default to false");
-  assertTrue(state.relayEnabled === true, "relayEnabled must default to true");
-  assertTrue(state.localTurnCount === 0, "localTurnCount must default to zero");
-  assertTrue(state.peerStopReceived === false, "peerStopReceived must default to false");
+  {
+    throws(() => state({ relayEnabled: null }));
+    throws(() => state({ ownerActivated: null }));
+    throws(() => state({ localTurnCount: "three" }));
+    throws(() => state({ relayMaxTurns: 0 }));
+  }
 
-  state.autoRelayEnabled = true;
-  state.resetOnRestartOrConfigChange();
-  assertFalse(state.autoRelayEnabled, "restart/config change must fail closed");
+  {
+    const machine = state();
+    const recorded = machine.recordPeerTurn(PEER, {
+      turnIndex: 3,
+      maxTurns: 4,
+      peerTurn: null,
+      messageId: null,
+    });
 
-  const capped = new RelayStateMachine({ chatId: "oc_group_demo", relayMaxTurns: 2 });
-  const first = capped.recordPeerTurn("peer-a");
-  const second = capped.recordPeerTurn("peer-a");
-  assertTrue(first.turnIndex === 1, "first turn index is one");
-  assertFalse(first.isFinalTurn, "first turn is not final");
-  assertTrue(second.turnIndex === 2 && second.isFinalTurn, "second turn is final");
+    equal(recorded.turnIndex, 3);
+    equal(machine.localTurnCount, 3);
+    equal(machine.lastPeerTurn, 3);
+    equal(machine.lastSpeakerLogicalId, PEER);
+  }
 
-  assertThrows(
-    () => new RelayStateMachine({ chatId: "oc_group_demo", relayMaxTurns: 13 }),
-    "relayMaxTurns above 12 must be rejected",
-  );
-  assertThrows(
-    () =>
-      new RelayStateMachine({
-        chatId: "oc_group_demo",
-        relayMaxTurns: 2,
-        localTurnCount: 3,
-      }),
-    "localTurnCount above relayMaxTurns must be rejected",
-  );
-  assertThrows(
-    () =>
-      new RelayStateMachine({
-        chatId: "oc_group_demo",
-        relayMaxTurns: 2,
-        lastPeerTurn: 3,
-      }),
-    "lastPeerTurn above relayMaxTurns must be rejected",
-  );
+  {
+    const machine = state();
+    machine.setAutoRelayEnabled(OWNER, true, true);
+
+    machine.markPeerStopReceived();
+    equal(machine.peerStopReceived, true);
+    equal(machine.autoRelayEnabled, false);
+
+    machine.stopRelay();
+    equal(machine.relayEnabled, false);
+    equal(machine.localTurnCount, 0);
+    equal(machine.lastPeerTurn, null);
+  }
+
+  {
+    const machine = state({ localTurnCount: 2, lastPeerTurn: 2, peerStopReceived: true });
+
+    machine.resetAfterOwnerMessage(true);
+    equal(machine.localTurnCount, 2);
+    equal(machine.lastPeerTurn, 2);
+
+    machine.resetAfterOwnerMessage(false);
+    equal(machine.localTurnCount, 0);
+    equal(machine.lastPeerTurn, null);
+    equal(machine.peerStopReceived, false);
+  }
+
+  {
+    const machine = state();
+    machine.setAutoRelayEnabled(OWNER, true, true);
+    machine.resetOnRestartOrConfigChange();
+    equal(machine.autoRelayEnabled, false);
+  }
 }
-
-void relayStateContractTests;

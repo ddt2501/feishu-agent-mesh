@@ -7,7 +7,10 @@ import {
   parseControlMarkers,
   parsePeerStop,
   parseRelayFooter,
+  safeDisplayName,
+  truncatePlainRelayBody,
 } from "../src/index.js";
+import { throws } from "./assert.js";
 
 function assertTrue(condition: boolean, message: string): void {
   if (!condition) {
@@ -21,9 +24,9 @@ function assertFalse(condition: boolean, message: string): void {
   }
 }
 
-function assertEqual<T>(actual: T, expected: T, message: string): void {
+function assertEqual<T>(actual: T, expected: T, message?: string): void {
   if (actual !== expected) {
-    throw new Error(`${message}: expected ${String(expected)}, got ${String(actual)}`);
+    throw new Error(`${message ?? "assertion failed"}: expected ${String(expected)}, got ${String(actual)}`);
   }
 }
 
@@ -97,6 +100,33 @@ export function protocolContractTests(): void {
   const oversizedGuard = checkTextRelaySize("body", "", 4000);
   assertFalse(oversizedGuard.allowed, "overhead above relay limit must fail size guard");
   assertEqual(oversizedGuard.maxBodyLength, 0, "oversized overhead leaves no body budget");
+
+  const residue = '<at user_id="ou_x">名字</at>';
+  assertTrue(mentionResiduePresent(residue), "first residue detection must pass");
+  assertTrue(mentionResiduePresent(residue), "repeated residue detection must not fail open");
+
+  assertEqual(
+    cleanMentionText("@Bot @Bot hello", "Bot"),
+    "hello",
+    "repeated self mention names are cleaned",
+  );
+  assertTrue(
+    parsePeerStop(inboundFrame, [{ id: { open_id: selfOpenId } }], selfOpenId),
+    "nested mention open_id must resolve",
+  );
+
+  assertEqual(safeDisplayName("<Alice>\r\nBob"), "AliceBob");
+  assertEqual(safeDisplayName(""), "协作机器人");
+  throws(() => checkTextRelaySize("body", "footer", -1));
+  throws(() => checkTextRelaySize("body", "footer", Number.NaN));
+  throws(() => formatRelayFooter(Number.NaN, 4, 1, "om_demo_message"));
+
+  const truncated = truncatePlainRelayBody("x".repeat(4001), "", 0);
+  assertEqual(truncated.truncated, true);
+  assertEqual(truncated.body.length, 4000);
+
+  assertEqual(parseControlMarkers("reply\n[NEEDS_OWNER]").marker, "needs_owner");
+  assertEqual(parseControlMarkers("reply\n[HANDOFF: next]").marker, "handoff");
 }
 
 void protocolContractTests;
