@@ -40,4 +40,4 @@ jobs:
       - name: TypeScript contract tests
         run: |
           npx -y -p typescript@5 tsc -p tsconfig.test.json
-          node /tmp/mesh-ts-build/core-ts/test/index.js
+          node packages/.ts-build/core-ts/test/index.js

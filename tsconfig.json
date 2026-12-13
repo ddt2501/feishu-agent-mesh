@@ -6,12 +6,13 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
+    "ignoreDeprecations": "6.0",
     "types": []
   },
   "include": [
     "packages/dsh-adapter-spec/types.ts",
     "packages/dsh-adapter-spec/type-tests.ts",
-    "packages/core-ts/src/index.ts",
-    "packages/core-ts/test/index.ts"
+    "packages/core-ts/src/**/*.ts",
+    "packages/core-ts/test/**/*.ts"
   ]
 }
