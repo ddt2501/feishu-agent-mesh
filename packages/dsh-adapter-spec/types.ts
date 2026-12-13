@@ -7,13 +7,15 @@
  * change the schema, regenerate, then verify with
  * `python tools/schema/build.py --check`.
  *
- * Only the adapter interface and the guard-decision type stay handwritten:
- * they describe DSH runtime behavior (event stream, submit semantics) that
- * cannot be expressed in a data schema.
+ * Only the adapter interface, host bridge, dedup port, and guard-decision type
+ * stay handwritten: they describe runtime behavior (event stream, permission
+ * submission, session lifecycle) that cannot be expressed in a data schema.
  */
 
 import type {
   AtTarget,
+  InboundGroupMessage,
+  Mention,
   OutboundPlan,
   PeerIdentity,
 } from "./types.generated.js";
@@ -70,7 +72,7 @@ export type OutboundPlanForAdapter = TextRelayPlan | CardReportPlan;
  * The frame is one plain-text Feishu message (`msg_type=text`), rendered by the
  * adapter as `<at user_id="{at.openId}">{at.displayName}</at>\n[PEER_STOP]`.
  * The receiver MUST intercept it at the inbound layer BEFORE any LLM call
- * (`protocol.parse_peer_stop()`), set `RelayState.peerStopReceived`, and stay
+ * (`protocol.parsePeerStop()`), set `RelayState.peerStopReceived`, and stay
  * silent; it is never forwarded as a prompt nor counted as a turn.
  */
 export type PeerStopPlan = TextRelayPlan & { body: "[PEER_STOP]" };
@@ -137,7 +139,7 @@ export interface TurnError {
 }
 
 /**
- * Event emitted by `MeshRelayAdapter.onTurnEvent` for a submitted peer turn.
+ * Event emitted by the adapter/host bridge for a submitted peer turn.
  *
  * Discriminated union so consumers cannot read `error` without narrowing on
  * `type === "error"` (and cannot read `text` on an error event).
@@ -148,66 +150,201 @@ export type TurnEvent =
   | { type: "error"; turnId: string; error: TurnError };
 
 /**
- * Minimal adapter interface a Cordis / DSH IM plugin must implement to join
- * the mesh. Peer turns are asynchronous: submit returns immediately with ids
- * and progress/final/error arrive through the event callback.
+ * Minimal channel-facing adapter interface a Cordis / DSH IM plugin implements.
  *
- * Outbound sends take a structured `OutboundPlanForAdapter`; the adapter owns
- * the Feishu transport details (plain text vs card, real `<at>` rendering,
- * `msg_type`). Callers never pass pre-rendered strings.
+ * This layer owns Feishu transport: plain text versus card, real `<at>`
+ * rendering, `msg_type`, and inbound event subscription. It does not own host
+ * session permissions or peer tool probing; those belong to `HostBridge`.
  */
-export interface MeshRelayAdapter {
+export interface ChannelAdapter {
   readonly nodeId: string;
   readonly appId: string;
 
   /**
    * Send a `text_relay` plan as Feishu plain text (`msg_type=text`):
    * the adapter renders `plan.at` into a real
-   * `<at user_id="{at.openId}">{at.displayName}</at>` tag (interactive cards
-   * do not trigger peer @ callbacks), then appends `body` and `footer`.
-   * `plan.body` is tag-free and MUST be sent verbatim. The parameter is the
-   * narrowed `TextRelayPlan`, so a `card_report` cannot be passed here.
+   * `<at user_id="{at.openId}">{at.displayName}</at>` tag, then appends
+   * `body` and `footer`. `plan.body` is tag-free and MUST be sent verbatim.
    */
   sendPlainTextRelay(chatId: string, plan: TextRelayPlan): Promise<void>;
 
   /**
    * Send a `card_report` plan as a rich Card 2.0 to the human owner. The card
    * MUST NOT contain an `<at>` tag; `body` and `footer` come from the plan.
-   * The parameter is the narrowed `CardReportPlan`, so a `text_relay` plan
-   * cannot be passed here.
    */
   sendOwnerReportCard(chatId: string, plan: CardReportPlan): Promise<void>;
 
   /**
    * Send the `[PEER_STOP]` control frame. `plan` MUST be a `text_relay` plan
-   * whose body is exactly `[PEER_STOP]` (see `PeerStopPlan`); the adapter
-   * renders `<at user_id="{at.openId}">{at.displayName}</at>\n[PEER_STOP]` as
-   * one plain-text message. The receiver MUST intercept it at the inbound layer
-   * BEFORE any LLM call, set `RelayState.peerStopReceived`, and stay silent; it
-   * is never forwarded as a prompt.
+   * whose body is exactly `[PEER_STOP]`; the adapter renders
+   * `<at user_id="{at.openId}">{at.displayName}</at>\n[PEER_STOP]` as one
+   * plain-text message.
    */
   sendPeerStop(chatId: string, plan: PeerStopPlan): Promise<void>;
 
   /**
-   * Submit one peer-triggered turn. The adapter MUST route it to a read-only
-   * session (`params.forceReadOnly === true`) and MUST NOT auto-submit when
-   * `RelayState.autoRelayEnabled` is false.
+   * Subscribe to normalized inbound group messages; return an unsubscribe
+   * function. Direct messages are filtered by `HostBridge` or the upper
+   * host layer and are outside this channel-adapter contract.
    */
+  onInboundMessage(handler: (message: InboundGroupMessage) => void): () => void;
+}
+
+/**
+ * Legacy combined adapter retained for the existing DSH plugin skeleton.
+ *
+ * Channel transport and host-session lifecycle remain declared once on
+ * `ChannelAdapter` and `HostBridge`; this alias only adds the legacy
+ * turn-cancellation and event-channel names expected by old callers.
+ */
+export type MeshRelayAdapter = ChannelAdapter &
+  HostBridge & {
+    /** Cancel an in-flight peer turn. No further events for it may arrive. */
+    cancelPeerTurn(turnId: string): Promise<void>;
+
+    /**
+     * Register the handler for turn events and return an unsubscribe function.
+     * Events may arrive after `submitPeerTurn` resolved; `final` and `error` are
+     * terminal for a turnId. Calling the returned function stops delivery to
+     * this handler and MUST be idempotent.
+     */
+    onTurnEvent(handler: (event: TurnEvent) => void): () => void;
+  };
+
+/** Permission request handed from the relay core to the host session bridge. */
+export interface PeerPermissionRequest {
+  chatId: string;
+  peerLogicalId: string;
+  peerOpenId: string;
+  requestedTools: string[];
+}
+
+/** Permission resolution returned by the host. Peer turns MUST stay read-only. */
+export interface PermissionResolution {
+  allowed: boolean;
+  reason: string;
+  readOnly: boolean;
+  deniedTools: string[];
+}
+
+/** Probed host tool surface for a dedicated peer session. */
+export interface ProbedToolSurface {
+  readOnly: boolean;
+  fileWrite: boolean;
+  commandExecution: boolean;
+  mediaMount: boolean;
+  outboundMedia: boolean;
+  tools: string[];
+}
+
+/** Request to archive a peer or owner session through the host bridge. */
+export interface SessionArchiveRequest {
+  chatId: string;
+  sessionId: string;
+  peerLogicalId?: string;
+  reason: string;
+}
+
+/**
+ * Host Bridge: the boundary between the relay core and the host runtime that
+ * owns sessions, permissions, tool probes, and session archives.
+ *
+ * The core never writes files, executes commands, mounts media, or sends
+ * outbound images itself; it asks this bridge to probe and enforce those limits.
+ */
+export interface HostBridge {
+  /** True only when the dedicated read-only peer session for `chatId` is ready. */
+  peerReady(chatId: string): Promise<boolean>;
+
+  /** Resolve a peer tool/permission request. A peer session must resolve read-only. */
+  resolvePermission(request: PeerPermissionRequest): Promise<PermissionResolution>;
+
+  /** Probe the host tool surface for a peer session before submitting a turn. */
+  probeTools(chatId: string, peerLogicalId: string): Promise<ProbedToolSurface>;
+
+  /** Submit one peer-triggered turn to the dedicated read-only host session. */
   submitPeerTurn(params: PeerTurnParams): Promise<{
     turnId: string;
     messageId: string;
-    /** Cancel this turn; equivalent to `cancelPeerTurn(turnId)`. */
     cancel(): Promise<void>;
   }>;
 
-  /** Cancel an in-flight peer turn. No further events for it may arrive. */
-  cancelPeerTurn(turnId: string): Promise<void>;
+  /** Subscribe to turn events; return an unsubscribe function. */
+  onTurn(handler: (event: TurnEvent) => void): () => void;
 
-  /**
-   * Register the handler for turn events and return an unsubscribe function.
-   * Events may arrive after `submitPeerTurn` resolved; `final` and `error` are
-   * terminal for a turnId. Calling the returned function stops delivery to this
-   * handler and MUST be idempotent.
-   */
-  onTurnEvent(handler: (event: TurnEvent) => void): () => void;
+  /** Archive a session after relay stop, reset, or host-side failure. */
+  archiveSession(request: SessionArchiveRequest): Promise<void>;
 }
+
+/** Terminal/active state for one inbound message in the dedup port. */
+export type DedupStoreState = "inflight" | "done" | "aborted";
+
+/** Claim result: a fresh claim, a repeated active claim, or an existing terminal record. */
+export type DedupClaimOutcome = "claimed" | "replayed" | "terminal";
+
+/** Lease and clock options for the reference in-memory store; production hosts inject the same semantics. */
+export interface DedupClaimOptions {
+  /** Lease duration in milliseconds. Defaults to the reference implementation's lease. */
+  leaseMs?: number;
+  /** Injectable clock timestamp for deterministic tests. */
+  now?: number;
+}
+
+/** One recorded dedup entry. Terminal records MUST NOT be revived. */
+export interface DedupRecord {
+  key: DedupKey;
+  state: DedupStoreState;
+  firstSeenAt: number;
+  terminalAt?: number;
+  /** Number of times an expired inflight record has been reclaimed after its lease. */
+  retryCount: number;
+  /** Expiry time for an inflight lease; absent when the record does not lease. */
+  leaseExpiresAt?: number;
+}
+
+/** Result returned when a caller attempts to claim an inbound message. */
+export interface DedupClaim {
+  outcome: DedupClaimOutcome;
+  record: DedupRecord;
+}
+
+/**
+ * Idempotency key. It MUST be `chat_id + message_id` only; the mutable host
+ * `sessionId` is deliberately absent so archive/rebuild replay cannot bypass
+ * dedup.
+ */
+export interface DedupKey {
+  chatId: string;
+  messageId: string;
+}
+
+/**
+ * Synchronous dedup-store port injected by the host.
+ *
+ * A production SQLite implementation performs the terminal transition as an
+ * atomic conditional update (`WHERE state = 'inflight'`), so a late `aborted`
+ * cannot overwrite a committed `done`. The in-memory reference implementation
+ * in `core-ts` preserves the same state-machine contract for tests.
+ */
+export interface DedupStore {
+  /** Claim an entry as inflight. A terminal record remains terminal. */
+  tryClaimInflight(key: DedupKey, options?: DedupClaimOptions): DedupClaim;
+
+  /** Transition an inflight record to `done` or `aborted`. */
+  markTerminal(key: DedupKey, state: "done" | "aborted"): DedupRecord;
+
+  /** Return the current record, or `undefined` when the key has not been seen. */
+  get(key: DedupKey): DedupRecord | undefined;
+
+  /** Mark every inflight record for one chat as aborted during `/stop` or peer-stop shutdown. */
+  abortInflightForChat(chatId: string): DedupRecord[];
+}
+
+/** Resolved mention shape accepted by protocol helpers in addition to wire `Mention`. */
+export type ProtocolMention =
+  | Mention
+  | {
+      openId?: string;
+      open_id?: string;
+      id?: { openId?: string; open_id?: string };
+    };

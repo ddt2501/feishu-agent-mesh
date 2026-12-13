@@ -68,6 +68,7 @@ feishu-agent-mesh/
 ├── packages/
 │   ├── core-py/                    # 零外部依赖的 Python 协议参考内核（可直接被 feishu-agy-bridge 复用）
 │   │   └── feishu_agent_mesh/
+│   ├── core-ts/                    # 零运行时依赖的 TypeScript 对称参考内核（协议规则、状态机、去重、记忆策略）
 │   └── dsh-adapter-spec/           # 给 DSH (TypeScript / Cordis) 侧的镜像类型契约与插件骨架
 │                                   # types.generated.ts 由 schema 生成，types.ts 只留适配器契约
 └── tests/

@@ -11,13 +11,26 @@
 
 import type {
   CardReportPlan,
+  ChannelAdapter,
+  DedupStore,
+  HostBridge,
   MeshRelayAdapter,
   PeerStopPlan,
   PeerTurnParams,
+  ProtocolMention,
   TextRelayPlan,
 } from "./types.js";
 
 declare const adapter: MeshRelayAdapter;
+const channelAdapter: ChannelAdapter = adapter;
+const hostBridge: HostBridge = adapter;
+declare const dedupStore: DedupStore;
+declare const mention: ProtocolMention;
+
+void channelAdapter;
+void hostBridge;
+void dedupStore;
+void mention;
 
 declare let peerTurnParams: PeerTurnParams;
 

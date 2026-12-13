@@ -26,6 +26,7 @@ build/
 node_modules/
 .npm/
 *.tsbuildinfo
+packages/.ts-build/
 
 # IDE & 系统文件
 .vscode/
