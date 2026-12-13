@@ -182,48 +182,34 @@ export interface ChannelAdapter {
    */
   sendPeerStop(chatId: string, plan: PeerStopPlan): Promise<void>;
 
-  /** Subscribe to normalized inbound group messages; return an unsubscribe function. */
+  /**
+   * Subscribe to normalized inbound group messages; return an unsubscribe
+   * function. Direct messages are filtered by `HostBridge` or the upper
+   * host layer and are outside this channel-adapter contract.
+   */
   onInboundMessage(handler: (message: InboundGroupMessage) => void): () => void;
 }
 
 /**
  * Legacy combined adapter retained for the existing DSH plugin skeleton.
  *
- * New implementations should split channel transport (`ChannelAdapter`) from
- * host session lifecycle (`HostBridge`). This interface remains compatible
- * with `type-tests.ts`; it does not widen the peer-turn security redline.
+ * Channel transport and host-session lifecycle remain declared once on
+ * `ChannelAdapter` and `HostBridge`; this alias only adds the legacy
+ * turn-cancellation and event-channel names expected by old callers.
  */
-export interface MeshRelayAdapter {
-  readonly nodeId: string;
-  readonly appId: string;
+export type MeshRelayAdapter = ChannelAdapter &
+  HostBridge & {
+    /** Cancel an in-flight peer turn. No further events for it may arrive. */
+    cancelPeerTurn(turnId: string): Promise<void>;
 
-  sendPlainTextRelay(chatId: string, plan: TextRelayPlan): Promise<void>;
-  sendOwnerReportCard(chatId: string, plan: CardReportPlan): Promise<void>;
-  sendPeerStop(chatId: string, plan: PeerStopPlan): Promise<void>;
-
-  /**
-   * Submit one peer-triggered turn. The adapter MUST route it to a read-only
-   * session (`params.forceReadOnly === true`) and MUST NOT auto-submit when
-   * `RelayState.autoRelayEnabled` is false.
-   */
-  submitPeerTurn(params: PeerTurnParams): Promise<{
-    turnId: string;
-    messageId: string;
-    /** Cancel this turn; equivalent to `cancelPeerTurn(turnId)`. */
-    cancel(): Promise<void>;
-  }>;
-
-  /** Cancel an in-flight peer turn. No further events for it may arrive. */
-  cancelPeerTurn(turnId: string): Promise<void>;
-
-  /**
-   * Register the handler for turn events and return an unsubscribe function.
-   * Events may arrive after `submitPeerTurn` resolved; `final` and `error` are
-   * terminal for a turnId. Calling the returned function stops delivery to this
-   * handler and MUST be idempotent.
-   */
-  onTurnEvent(handler: (event: TurnEvent) => void): () => void;
-}
+    /**
+     * Register the handler for turn events and return an unsubscribe function.
+     * Events may arrive after `submitPeerTurn` resolved; `final` and `error` are
+     * terminal for a turnId. Calling the returned function stops delivery to
+     * this handler and MUST be idempotent.
+     */
+    onTurnEvent(handler: (event: TurnEvent) => void): () => void;
+  };
 
 /** Permission request handed from the relay core to the host session bridge. */
 export interface PeerPermissionRequest {
@@ -293,14 +279,15 @@ export interface HostBridge {
 /** Terminal/active state for one inbound message in the dedup port. */
 export type DedupStoreState = "inflight" | "done" | "aborted";
 
-/**
- * Idempotency key. It MUST be `chat_id + message_id` only; the mutable host
- * `sessionId` is deliberately absent so archive/rebuild replay cannot bypass
- * dedup.
- */
-export interface DedupKey {
-  chatId: string;
-  messageId: string;
+/** Claim result: a fresh claim, a repeated active claim, or an existing terminal record. */
+export type DedupClaimOutcome = "claimed" | "replayed" | "terminal";
+
+/** Lease and clock options for the reference in-memory store; production hosts inject the same semantics. */
+export interface DedupClaimOptions {
+  /** Lease duration in milliseconds. Defaults to the reference implementation's lease. */
+  leaseMs?: number;
+  /** Injectable clock timestamp for deterministic tests. */
+  now?: number;
 }
 
 /** One recorded dedup entry. Terminal records MUST NOT be revived. */
@@ -309,6 +296,26 @@ export interface DedupRecord {
   state: DedupStoreState;
   firstSeenAt: number;
   terminalAt?: number;
+  /** Number of times an expired inflight record has been reclaimed after its lease. */
+  retryCount: number;
+  /** Expiry time for an inflight lease; absent when the record does not lease. */
+  leaseExpiresAt?: number;
+}
+
+/** Result returned when a caller attempts to claim an inbound message. */
+export interface DedupClaim {
+  outcome: DedupClaimOutcome;
+  record: DedupRecord;
+}
+
+/**
+ * Idempotency key. It MUST be `chat_id + message_id` only; the mutable host
+ * `sessionId` is deliberately absent so archive/rebuild replay cannot bypass
+ * dedup.
+ */
+export interface DedupKey {
+  chatId: string;
+  messageId: string;
 }
 
 /**
@@ -321,14 +328,23 @@ export interface DedupRecord {
  */
 export interface DedupStore {
   /** Claim an entry as inflight. A terminal record remains terminal. */
-  tryClaimInflight(key: DedupKey): DedupRecord;
+  tryClaimInflight(key: DedupKey, options?: DedupClaimOptions): DedupClaim;
 
   /** Transition an inflight record to `done` or `aborted`. */
   markTerminal(key: DedupKey, state: "done" | "aborted"): DedupRecord;
 
   /** Return the current record, or `undefined` when the key has not been seen. */
   get(key: DedupKey): DedupRecord | undefined;
+
+  /** Mark every inflight record for one chat as aborted during `/stop` or peer-stop shutdown. */
+  abortInflightForChat(chatId: string): DedupRecord[];
 }
 
 /** Resolved mention shape accepted by protocol helpers in addition to wire `Mention`. */
-export type ProtocolMention = Mention | { openId?: string; open_id?: string };
+export type ProtocolMention =
+  | Mention
+  | {
+      openId?: string;
+      open_id?: string;
+      id?: { openId?: string; open_id?: string };
+    };
