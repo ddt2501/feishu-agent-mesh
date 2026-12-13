@@ -35,4 +35,9 @@ jobs:
         run: python -m unittest discover -s tests -p "test_packaging.py" -v
 
       - name: TypeScript contract type-checks
-        run: npx -y -p typescript@5 tsc --strict --noEmit packages/dsh-adapter-spec/types.ts packages/dsh-adapter-spec/type-tests.ts
+        run: npx -y -p typescript@5 tsc --strict --noEmit -p tsconfig.json
+
+      - name: TypeScript contract tests
+        run: |
+          npx -y -p typescript@5 tsc -p tsconfig.test.json
+          node /tmp/mesh-ts-build/core-ts/test/index.js
