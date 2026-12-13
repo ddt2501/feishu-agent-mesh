@@ -24,6 +24,29 @@ export function memoryPolicyContractTests(): void {
   const unknownTrust = policy.decide({ sourceKind: "user", role: "member" });
   equal(unknownTrust.allow, false);
 
+  const unknownRoles: unknown[] = [
+    "PEER",
+    "peer ",
+    "unknown",
+    null,
+    123,
+  ];
+  for (const role of unknownRoles) {
+    const denied = policy.decide({
+      sourceKind: "user",
+      role: role as MemoryIngestInput["role"],
+      trustLevel: "owner",
+    });
+    equal(denied.allow, false);
+  }
+
+  const nonStringSource = policy.decide({
+    sourceKind: 123 as unknown as string,
+    role: "owner",
+    trustLevel: "owner",
+  });
+  equal(nonStringSource.allow, false);
+
   const nullInput = policy.decide(null);
   equal(nullInput.allow, false);
   const undefinedInput = policy.decide(undefined);

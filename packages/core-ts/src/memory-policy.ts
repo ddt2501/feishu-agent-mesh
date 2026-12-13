@@ -44,8 +44,16 @@ export class MemoryDualLockPolicy {
       return deny("memory ingest input must be an object; unknown input is denied before write");
     }
 
-    if (input.role === "peer") {
-      return deny("peer session is denied by the role dual lock before source-kind evaluation");
+    if (
+      input.role !== undefined &&
+      input.role !== "owner" &&
+      input.role !== "member"
+    ) {
+      return deny("unregistered role is denied by the role dual lock before source-kind evaluation");
+    }
+
+    if (typeof input.sourceKind !== "string") {
+      return deny("source kind must be a string; unknown source kind is denied before write");
     }
 
     if (input.sourceKind === "user" && input.trustLevel === "owner") {
@@ -58,6 +66,6 @@ export class MemoryDualLockPolicy {
       );
     }
 
-    return deny(`source kind "${String(input.sourceKind)}" is denied by the memory source policy`);
+    return deny(`source kind "${input.sourceKind}" is denied by the memory source policy`);
   }
 }
