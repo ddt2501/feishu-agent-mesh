@@ -23,23 +23,33 @@ export interface MemoryPolicyDecision {
   reason: string;
 }
 
-const ALLOW: MemoryPolicyDecision = {
-  allow: true,
-  reason: "owner human message may enter memory ingest",
-};
-
 function deny(reason: string): MemoryPolicyDecision {
-  return { allow: false, reason };
+  return Object.freeze({ allow: false, reason });
+}
+
+function allow(): MemoryPolicyDecision {
+  return Object.freeze({
+    allow: true,
+    reason: "owner human message may enter memory ingest",
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object";
 }
 
 export class MemoryDualLockPolicy {
-  decide(input: MemoryIngestInput): MemoryPolicyDecision {
+  decide(input: MemoryIngestInput | null | undefined): MemoryPolicyDecision {
+    if (!isRecord(input)) {
+      return deny("memory ingest input must be an object; unknown input is denied before write");
+    }
+
     if (input.role === "peer") {
       return deny("peer session is denied by the role dual lock before source-kind evaluation");
     }
 
     if (input.sourceKind === "user" && input.trustLevel === "owner") {
-      return ALLOW;
+      return allow();
     }
 
     if (input.sourceKind === "user") {
@@ -48,6 +58,6 @@ export class MemoryDualLockPolicy {
       );
     }
 
-    return deny(`source kind "${input.sourceKind}" is denied by the memory source policy`);
+    return deny(`source kind "${String(input.sourceKind)}" is denied by the memory source policy`);
   }
 }
